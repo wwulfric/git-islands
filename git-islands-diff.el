@@ -575,14 +575,43 @@ The unified viewer's own rendering is no edit."
                 (eq (window-buffer right) (git-islands-diff-session-right session)))
        (cond ((eq window left) right) ((eq window right) left))))))
 
-(defun git-islands-diff-pixel-scroll (scroll delta)
-  "Apply SCROLL by DELTA pixels to both aligned panes of a diff."
+(defun git-islands-diff-scroll-down (delta)
+  "Advance the selected diff pane by DELTA pixels, including filler rows."
+  ;; Hit-testing a pixel inside a multiline display string returns its
+  ;; newline's buffer position, losing which display row the pixel hit.
+  ;; Measure from logical line starts so every filler pixel counts once.
+  (let ((offset (+ (window-vscroll nil t) delta)) start)
+    ;; Pixel measurements otherwise subtract the window’s current vscroll.
+    (set-window-vscroll nil 0 t t)
+    (save-excursion
+      (goto-char (window-start))
+      (beginning-of-line)
+      (setq start (point))
+      (catch 'inside-line
+        (while (< start (point-max))
+          (forward-line 1)
+          (let ((height (cdr (window-text-pixel-size nil start (point) nil nil nil t))))
+            (when (< offset height) (throw 'inside-line nil))
+            (setq offset (- offset height)
+                  start (point))))))
+    (when (= start (point-max)) (setq offset 0))
+    (set-window-start nil start t)
+    (set-window-vscroll nil offset t t)
+    (unless (pos-visible-in-window-p (point))
+      (goto-char start)
+      (when (and (> offset 0) (< start (point-max)))
+        (let ((next (line-beginning-position 2)))
+          (when (pos-visible-in-window-p next nil t) (goto-char next)))))))
+
+(defun git-islands-diff-pixel-scroll (scroll delta &optional paired-scroll)
+  "Apply SCROLL by DELTA pixels, using PAIRED-SCROLL for aligned panes."
   (let* ((window (selected-window))
          (peer (and git-islands-diff-current
                     (git-islands-diff-peer git-islands-diff-current window))))
     (if (not peer)
         (funcall scroll delta)
-      (let ((git-islands-diff-syncing t))
+      (let ((git-islands-diff-syncing t)
+            (scroll (or paired-scroll scroll)))
         (unwind-protect
             (progn
               (funcall scroll delta)
@@ -596,9 +625,13 @@ The unified viewer's own rendering is no edit."
             (set-window-parameter side 'git-islands-diff-synced-start
                                   (window-start side))))))))
 
+(defun git-islands-diff-pixel-scroll-down (scroll delta)
+  "Use filler-aware scrolling for a paired diff and SCROLL elsewhere."
+  (git-islands-diff-pixel-scroll scroll delta #'git-islands-diff-scroll-down))
+
 (with-eval-after-load 'pixel-scroll
-  (dolist (scroll '(pixel-scroll-precision-scroll-up pixel-scroll-precision-scroll-down))
-    (advice-add scroll :around #'git-islands-diff-pixel-scroll)))
+  (advice-add 'pixel-scroll-precision-scroll-up :around #'git-islands-diff-pixel-scroll)
+  (advice-add 'pixel-scroll-precision-scroll-down :around #'git-islands-diff-pixel-scroll-down))
 
 (defun git-islands-diff-scrolled (window start)
   "Scroll the other side of WINDOW's diff to face START."
