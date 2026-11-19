@@ -304,12 +304,16 @@ PATH is relative to ROOT."
     (goto-char (point-min))
     (if (zerop (forward-line (1- line))) (point) (point-max))))
 
+(defvar-local git-islands-diff--fillers nil
+  "Filler strings and the source lines they represent in the opposite pane.")
+
 (defun git-islands-diff-clear (buffer)
   "Remove the diff's marks from BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (save-restriction
         (widen)
+        (setq git-islands-diff--fillers nil)
         (remove-overlays (point-min) (point-max) 'git-islands-diff t)))))
 
 (defun git-islands-diff-mark (start end face)
@@ -320,7 +324,7 @@ PATH is relative to ROOT."
     (overlay-put overlay 'priority -10)
     overlay))
 
-(defun git-islands-diff-fill (line count &optional face filler)
+(defun git-islands-diff-fill (line count &optional face filler source-line)
   "Show COUNT blank lines before LINE of the current buffer.
 FACE is the one the line before LINE is colored with, if any.  FILLER
 is the blank lines' face, `git-islands-diff-filler' by default."
@@ -343,7 +347,35 @@ is the blank lines' face, `git-islands-diff-filler' by default."
      ((= line 1) (overlay-put overlay 'before-string rows))
      ;; Past a last line with no newline.
      (t (overlay-put overlay 'after-string (concat "\n" rows))))
+    (when source-line
+      (let ((string (or (overlay-get overlay 'display) (overlay-get overlay 'before-string)
+                        (overlay-get overlay 'after-string))))
+        (push (list string count source-line) git-islands-diff--fillers)))
     (overlay-put overlay 'git-islands-diff t)))
+
+(defun git-islands-diff-row-height (window from to &optional include-last)
+  "Measure FROM to TO including all display rows, independent of WINDOW's scroll."
+  (+ (window-vscroll window t)
+     (cdr (window-text-pixel-size window from to nil nil nil (not include-last)))))
+
+(defun git-islands-diff-size-fillers (session)
+  "Give each filler row the measured height of its facing source line."
+  (dolist (window (git-islands-diff-session-windows session))
+    (when-let* (((window-live-p window))
+                ((display-graphic-p (window-frame window)))
+                (peer (git-islands-diff-peer session window)))
+      (dolist (entry (buffer-local-value 'git-islands-diff--fillers (window-buffer window)))
+        (pcase-let ((`(,string ,count ,first) entry))
+          (with-current-buffer (window-buffer peer)
+            (save-excursion
+              (goto-char (git-islands-diff-line-position first))
+              (dotimes (i count)
+                (let ((start (point)) (index (+ (- (length string) count) i)))
+                  (forward-line 1)
+                  (let ((height (git-islands-diff-row-height
+                                 peer start (point) (and (eobp) (not (bolp))))))
+                    (put-text-property index (1+ index) 'line-height
+                                       (list 1 (max 1 height)) string)))))))))))
 
 (defun git-islands-diff-filler-face (kind)
   "Return the face of blank lines standing for a hunk of KIND."
@@ -474,7 +506,7 @@ unstages them when the index already has them."
               (git-islands-diff-mark (car left-region) (cdr left-region) face))
             (when (> rc lc)
               (git-islands-diff-fill (if (> lc 0) (+ ls lc) (1+ ls)) (- rc lc)
-                                     (and (> lc 0) face) filler))))
+                                     (and (> lc 0) face) filler (+ rs lc)))))
         (with-current-buffer right
           (save-restriction
             (widen)
@@ -484,7 +516,7 @@ unstages them when the index already has them."
               (git-islands-diff-mark (car right-region) (cdr right-region) face))
             (when (> lc rc)
               (git-islands-diff-fill (if (> rc 0) (+ rs rc) (1+ rs)) (- lc rc)
-                                     (and (> rc 0) face) filler))))
+                                     (and (> rc 0) face) filler (+ ls rc)))))
         ;; Mark the changed words of a modified hunk that is not too long.
         (when (and (eq kind 'modified) (< (+ lc rc) 400))
           (ignore-errors
@@ -531,6 +563,7 @@ highlighted lines shorter than surrounding code in personal configurations."
     (git-islands-diff-decorate session)
     (git-islands-diff-preserve-spacing (git-islands-diff-session-left session))
     (git-islands-diff-preserve-spacing (git-islands-diff-session-right session))
+    (git-islands-diff-size-fillers session)
     (when (buffer-live-p (git-islands-diff-session-unified session))
       (git-islands-diff-unified-render session))
     (force-mode-line-update t)))
@@ -575,59 +608,92 @@ The unified viewer's own rendering is no edit."
                 (eq (window-buffer right) (git-islands-diff-session-right session)))
        (cond ((eq window left) right) ((eq window right) left))))))
 
-(defun git-islands-diff-scroll-down (delta)
-  "Advance the selected diff pane by DELTA pixels, including filler rows."
-  ;; Hit-testing a pixel inside a multiline display string returns its
-  ;; newline's buffer position, losing which display row the pixel hit.
-  ;; Measure from logical line starts so every filler pixel counts once.
-  (let ((offset (+ (window-vscroll nil t) delta)) start)
-    ;; Pixel measurements otherwise subtract the window’s current vscroll.
-    (set-window-vscroll nil 0 t t)
-    (save-excursion
-      (goto-char (window-start))
-      (beginning-of-line)
-      (setq start (point))
-      (catch 'inside-line
-        (while (< start (point-max))
-          (forward-line 1)
-          (let ((height (cdr (window-text-pixel-size nil start (point) nil nil nil t))))
-            (when (< offset height) (throw 'inside-line nil))
-            (setq offset (- offset height)
-                  start (point))))))
-    (when (= start (point-max)) (setq offset 0))
-    (set-window-start nil start t)
-    (set-window-vscroll nil offset t t)
-    (unless (pos-visible-in-window-p (point))
-      (goto-char start)
-      (when (and (> offset 0) (< start (point-max)))
-        (let ((next (line-beginning-position 2)))
-          (when (pos-visible-in-window-p next nil t) (goto-char next)))))))
+(defun git-islands-diff-scroll-anchors (session line left)
+  "Return facing logical lines at or before LINE on the LEFT or right side.
+Inside an unpaired run, both anchors precede its real and filler rows."
+  (let ((shift 0))
+    (catch 'anchors
+      (dolist (hunk (git-islands-diff-session-hunks session))
+        (let* ((count (if left (git-islands-hunk-left-count hunk)
+                        (git-islands-hunk-right-count hunk)))
+               (other (if left (git-islands-hunk-right-count hunk)
+                        (git-islands-hunk-left-count hunk)))
+               (first (+ (if left (git-islands-hunk-left-start hunk)
+                           (git-islands-hunk-right-start hunk))
+                         (if (zerop count) 1 0))))
+          ;; A leading insertion shares the first real line with its
+          ;; before-string.  Measure both sides from the buffer start there.
+          (when (and (= first 1) (zerop (min count other)) (<= line (1+ count)))
+            (throw 'anchors (cons 1 1)))
+          (when (< line (+ first count))
+            (let ((anchor (min line (+ first other -1))))
+              (throw 'anchors (cons (max 1 anchor) (max 1 (+ anchor shift))))))
+          (setq shift (+ shift other (- count)))))
+      (cons line (+ line shift)))))
 
-(defun git-islands-diff-pixel-scroll (scroll delta &optional paired-scroll)
-  "Apply SCROLL by DELTA pixels, using PAIRED-SCROLL for aligned panes."
-  (let* ((window (selected-window))
-         (peer (and git-islands-diff-current
-                    (git-islands-diff-peer git-islands-diff-current window))))
+(defun git-islands-diff-place-view (start offset)
+  "Display the selected pane OFFSET pixels from logical line start START."
+  (save-excursion
+    (goto-char start)
+    (while (and (< offset 0) (> start (point-min)))
+      (forward-line -1)
+      (cl-incf offset (git-islands-diff-row-height nil (point) start))
+      (setq start (point)))
+    (catch 'inside-line
+      (while (< start (point-max))
+        (forward-line 1)
+        (when (and (eobp) (not (bolp))) (throw 'inside-line nil))
+        (let ((height (git-islands-diff-row-height nil start (point))))
+          (when (< offset height) (throw 'inside-line nil))
+          (setq offset (- offset height) start (point))))))
+  ;; The final logical line can own filler even in an empty buffer.
+  (when (>= start (save-excursion (goto-char (point-max)) (pos-bol)))
+    (let ((height (git-islands-diff-row-height nil start (point-max) t)))
+      (setq offset (min offset (- height (window-default-line-height))))))
+  (setq offset (max 0 offset))
+  (unless (= start (window-start)) (set-window-start nil start t))
+  (unless (= offset (window-vscroll nil t)) (set-window-vscroll nil offset t t))
+  (unless (pos-visible-in-window-p (point))
+    (goto-char start)
+    (when (and (> offset 0) (< start (point-max)))
+      (let ((next (line-beginning-position 2)))
+        (when (pos-visible-in-window-p next nil t) (goto-char next))))))
+
+(defun git-islands-diff-wheel (scroll delta direction)
+  "Move both panes to one aligned row and pixel offset for this wheel step.
+DIRECTION is 1 toward the end or -1 toward the start.  Use SCROLL elsewhere."
+  (let* ((session git-islands-diff-current)
+         (peer (and session (git-islands-diff-peer session (selected-window)))))
     (if (not peer)
         (funcall scroll delta)
       (let ((git-islands-diff-syncing t)
-            (scroll (or paired-scroll scroll)))
-        (unwind-protect
-            (progn
-              (funcall scroll delta)
-              (with-selected-window peer
-                (condition-case nil
-                    (funcall scroll delta)
-                  ((beginning-of-buffer end-of-buffer) nil))))
-          ;; Redisplay may report these starts after the dynamic guard ends.
-          ;; A second, line-based sync would discard the offset into a filler.
-          (dolist (side (list window peer))
-            (set-window-parameter side 'git-islands-diff-synced-start
-                                  (window-start side))))))))
+            (start (save-excursion (goto-char (window-start)) (pos-bol)))
+            (offset (+ (window-vscroll nil t) (* direction delta))))
+        ;; Advance the driver once.  Project its *result*, including any
+        ;; clamping at buffer limits, so the follower's history is irrelevant.
+        (git-islands-diff-place-view start offset)
+        (set-window-parameter nil 'git-islands-diff-synced-start (window-start))
+        (git-islands-diff-project-view session (window-start) peer)))))
+
+(defun git-islands-diff-project-view (session start peer)
+  "Project START and the driver's pixel offset onto PEER in SESSION."
+  (let* ((line (line-number-at-pos start t))
+         (anchors (git-islands-diff-scroll-anchors session line (git-islands-diff-left-p)))
+         (offset (window-vscroll nil t)))
+    (unless (= line (car anchors))
+      (cl-incf offset (git-islands-diff-row-height
+                       nil (git-islands-diff-line-position (car anchors)) start)))
+    (with-selected-window peer
+      (git-islands-diff-place-view (git-islands-diff-line-position (cdr anchors)) offset)
+      (set-window-parameter nil 'git-islands-diff-synced-start (window-start)))))
+
+(defun git-islands-diff-pixel-scroll (scroll delta)
+  "Scroll a paired diff toward the beginning by DELTA pixels."
+  (git-islands-diff-wheel scroll delta -1))
 
 (defun git-islands-diff-pixel-scroll-down (scroll delta)
-  "Use filler-aware scrolling for a paired diff and SCROLL elsewhere."
-  (git-islands-diff-pixel-scroll scroll delta #'git-islands-diff-scroll-down))
+  "Scroll a paired diff toward the end by DELTA pixels."
+  (git-islands-diff-wheel scroll delta 1))
 
 (with-eval-after-load 'pixel-scroll
   (advice-add 'pixel-scroll-precision-scroll-up :around #'git-islands-diff-pixel-scroll)
@@ -640,16 +706,20 @@ The unified viewer's own rendering is no edit."
               ((not (equal start (window-parameter window 'git-islands-diff-synced-start))))
               (other (git-islands-diff-peer session window)))
     (set-window-parameter window 'git-islands-diff-synced-start nil)
-    (let* ((from-left (eq (current-buffer) (git-islands-diff-session-left session)))
-           (target (git-islands-diff-map-line (git-islands-diff-session-hunks session)
-                                              (line-number-at-pos start t) from-left))
-           (git-islands-diff-syncing t))
-      (with-current-buffer (window-buffer other)
-        (let ((position (git-islands-diff-line-position target)))
-          (unless (= position (window-start other))
-            (set-window-parameter other 'git-islands-diff-synced-start position)
-            (set-window-start other position t)
-            (set-window-point other position)))))))
+    (let ((git-islands-diff-syncing t))
+      (if (display-graphic-p (window-frame window))
+          (with-selected-window window
+            (git-islands-diff-project-view session start other))
+        ;; A terminal has no pixel viewport.  Keep its logical-line sync.
+        (let* ((from-left (eq (current-buffer) (git-islands-diff-session-left session)))
+               (target (git-islands-diff-map-line (git-islands-diff-session-hunks session)
+                                                  (line-number-at-pos start t) from-left)))
+          (with-current-buffer (window-buffer other)
+            (let ((position (git-islands-diff-line-position target)))
+              (unless (= position (window-start other))
+                (set-window-parameter other 'git-islands-diff-synced-start position)
+                (set-window-start other position t)
+                (set-window-point other position)))))))))
 
 ;;;; Navigation and actions
 
@@ -1038,6 +1108,7 @@ Point goes to HUNK, or to the first difference."
           (set-window-parameter window 'git-islands-diff-synced-start nil)
           (with-current-buffer (window-buffer window)
             (set-window-margins window left-margin-width right-margin-width)))
+        (git-islands-diff-size-fillers session)
         (select-window right-window)
         (when-let* ((hunk (or hunk (car (git-islands-diff-session-hunks session)))))
           (goto-char (git-islands-diff-line-position (car (git-islands-diff-side-lines hunk nil))))

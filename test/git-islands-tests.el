@@ -796,6 +796,64 @@
     (should (= (git-islands-diff-map-line hunks 6 nil) 5))
     (should (= (git-islands-diff-map-line hunks 7 nil) 5))))
 
+(ert-deftest git-islands-diff-wheel-keeps-facing-rows-aligned ()
+  (skip-unless (display-graphic-p))
+  (let ((frame (make-frame '((width . 100) (height . 38))))
+        (left (generate-new-buffer " *diff scroll left*"))
+        (right (generate-new-buffer " *diff scroll right*")))
+    (unwind-protect
+        (with-selected-frame frame
+          (let* ((a (selected-window))
+                 (pixel-scroll-precision-mode t)
+                 (pixel-scroll-precision-interpolate-mice nil)
+                 (b (split-window-right))
+                 (session (git-islands-diff-session-create
+                           :left left :right right :windows (list a b))))
+            (cl-loop for buffer in (list left right) for window in (list a b) do
+                     (set-window-buffer window buffer)
+                     (with-current-buffer buffer
+                       (dotimes (i 55)
+                         (when (and (= i 8) (eq buffer right))
+                           (insert (propertize "one\ntwo\nthree\nfour\nfive\nsix\n"
+                                               'line-height '(1 36))))
+                         (insert (format "Common line %d\n" i)))
+                       (setq-local git-islands-diff-current session)
+                       (set-window-point window 1)
+                       (set-window-start window 1)))
+            (setf (git-islands-diff-session-hunks session)
+                  (git-islands-diff-texts left right))
+            (with-current-buffer left (git-islands-diff-fill 9 6 nil nil 9))
+            (git-islands-diff-size-fillers session)
+            (redisplay t)
+            ;; A pane can already have a partial-line offset when it joins.
+            (set-window-vscroll b 6 t)
+            (let (previous-y)
+              (cl-loop for delta in '(-65 -70 -84 45 51 -72 37 24)
+                     for i from 0
+                     for driver = (if (zerop (% i 2)) a b) do
+                     (select-window driver)
+                     (execute-kbd-macro
+                      (vector (list (if (< delta 0) 'wheel-down 'wheel-up)
+                                    (posn-at-x-y 40 40 driver) 1 nil
+                                    (cons 0.0 (float delta)))))
+                     (redisplay t)
+                     ;; These independently known buffer lines have identical text.
+                     (let ((ys (cl-loop for window in (list a b)
+                                        for line in '(17 23) collect
+                                        (with-current-buffer (window-buffer window)
+                                          (cadr (pos-visible-in-window-p
+                                                 (git-islands-diff-line-position line)
+                                                 window t))))))
+                       (should (cl-every #'numberp ys))
+                       (should (= (car ys) (cadr ys)))
+                       (when previous-y
+                         (should (= (- (car ys) previous-y) delta)))
+                       (setq previous-y (car ys))
+                       (should (> (window-start a) 1)))))))
+      (delete-frame frame)
+      (kill-buffer left)
+      (kill-buffer right))))
+
 (ert-deftest git-islands-diff-compares-buffers ()
   (with-temp-buffer
     (insert "a\nb\nc\nd\n")
@@ -826,7 +884,11 @@
         (with-current-buffer right
           (git-islands-diff-scrolled right-window (git-islands-diff-line-position 6)))
         (with-current-buffer left
-          (should (= (line-number-at-pos (window-start left-window)) 5))
+          (if (display-graphic-p)
+              (progn
+                (should (= (line-number-at-pos (window-start left-window)) 4))
+                (should (> (window-vscroll left-window t) 0)))
+            (should (= (line-number-at-pos (window-start left-window)) 5)))
           ;; A delayed notification from the shorter side cannot map a
           ;; filler back to the exact source row.  Leave the driver alone.
           (let ((start (window-start right-window))
