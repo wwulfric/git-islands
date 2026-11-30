@@ -429,6 +429,8 @@ Filtering by user or text leaves gaps the graph cannot join."
   "Insert COMMIT's row at point."
   (let ((start (point)))
     (insert (if (git-islands-commit-row commit) (propertize " " 'git-islands-graph t) "")
+            (propertize (concat (substring (git-islands-commit-hash commit) 0 8) "  ")
+                        'face 'tool-islands-dim)
             (propertize (git-islands-commit-subject commit) 'git-islands-subject t)
             ;; Branches and tags at the subject column's end, as in IntelliJ:
             ;; a space placed where they start, then the labels.
@@ -539,6 +541,9 @@ and shorten its subject to fit before them."
              (graph (if graphp (+ (* git-islands-log-columns git-islands-graph-lane-width)
                                   git-islands-graph-padding)
                       0))
+             (hash-width (string-pixel-width
+                          (buffer-substring (if graphp (1+ start) start) subject-start)
+                          (current-buffer)))
              (columns (cond ((memq 'author shown) (+ git-islands-log-author-width git-islands-log-date-width))
                             ((memq 'date shown) git-islands-log-date-width)
                             (t 0)))
@@ -551,7 +556,7 @@ and shorten its subject to fit before them."
                                                    (current-buffer))
                        0))
              (refs (if align (+ labels git-islands-log-ref-gap) 0))
-             (room (- width tool-islands-row-inset graph columns refs 16)))
+             (room (- width tool-islands-row-inset graph hash-width columns refs 16)))
         (when align
           (put-text-property align (1+ align) 'display
                              `(space :align-to (- right (,(+ columns refs))))))

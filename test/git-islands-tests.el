@@ -580,6 +580,9 @@
       ;; Selecting a commit by hash.
       (let ((hash (git-islands-test-git "rev-parse" "HEAD~1")))
         (goto-char (git-islands-log-position (substring hash 0 7)))
+        (should (search-forward (concat (substring hash 0 8) "  "
+                                        (git-islands-commit-subject (git-islands-log-commit)))
+                                (line-end-position) t))
         (should (equal (git-islands-commit-hash (git-islands-log-commit)) hash))))))
 
 (ert-deftest git-islands-log-reads-pages ()
