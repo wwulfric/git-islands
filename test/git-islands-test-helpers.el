@@ -50,9 +50,17 @@
            (git-islands-test-git "commit" "-q" "-m" "Initial")
            ,@body)
        (dolist (buffer (buffer-list))
-         (when (string-match-p (regexp-quote (abbreviate-file-name root))
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (cond
+              ((and buffer-file-name (not (file-remote-p buffer-file-name))
+                    (file-in-directory-p buffer-file-name root))
+               ;; The fixture owns this file, including its unsaved test edits.
+               (set-buffer-modified-p nil)
+               (kill-buffer buffer))
+              ((string-match-p (regexp-quote (abbreviate-file-name root))
                                (buffer-name buffer))
-           (kill-buffer buffer)))
+               (kill-buffer buffer))))))
        (clrhash git-islands-status-cache)
        (clrhash git-islands-status-callbacks)
        (maphash (lambda (_ timer) (cancel-timer timer)) git-islands-refresh-timers)
