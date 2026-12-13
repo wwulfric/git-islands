@@ -52,5 +52,4 @@ After startup completes, the personal frame is resized to 1300 × 830 content
 pixels (startup frame settings otherwise restore 800 × 750). The bare frame
 uses `-g 180x55`. Both images are window captures, including native window
 chrome, with the margin described above. The commit message area uses the package’s minimum-body-height policy; it
-is not manually resized for the screenshot. Diff disables soft wrapping
-while open, including in the personal configuration.
+is not manually resized for the screenshot. Diff wraps long lines to the width of each pane.

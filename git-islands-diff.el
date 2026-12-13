@@ -235,9 +235,8 @@ A diff is one editor tab, as in IntelliJ, not the editor's whole strip."
                                 (and (boundp symbol) (symbol-value symbol))))
                         '(truncate-lines truncate-partial-width-windows
                           left-margin-width right-margin-width tab-line-tabs-function)))
-          ;; Alignment fillers count logical lines, so never soft-wrap either side.
-          (setq-local truncate-lines t
-                      truncate-partial-width-windows t
+          (setq-local truncate-lines nil
+                      truncate-partial-width-windows nil
                       tab-line-tabs-function #'git-islands-diff-tabs))
         (when (and git-islands-diff-line-numbers
                    (null display-line-numbers)

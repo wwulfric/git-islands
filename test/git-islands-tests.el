@@ -130,18 +130,33 @@
 (ert-deftest git-islands-diff-restores-soft-wrapping ()
   (dolist (local '(nil t))
     (with-temp-buffer
-      (let ((truncate-lines nil) (truncate-partial-width-windows nil))
+      (let ((truncate-lines t) (truncate-partial-width-windows t))
         (when local
-          (setq-local truncate-lines nil truncate-partial-width-windows nil))
+          (setq-local truncate-lines t truncate-partial-width-windows t))
         (git-islands-diff-mode 1)
         (git-islands-diff-mode 1)
-        (should truncate-lines)
-        (should truncate-partial-width-windows)
-        (git-islands-diff-mode -1)
         (should-not truncate-lines)
         (should-not truncate-partial-width-windows)
+        (git-islands-diff-mode -1)
+        (should truncate-lines)
+        (should truncate-partial-width-windows)
         (should (eq (local-variable-p 'truncate-lines) local))
         (should (eq (local-variable-p 'truncate-partial-width-windows) local))))))
+
+(ert-deftest git-islands-diff-wraps-long-lines-in-split-panes ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let ((peer (split-window-right)))
+      (dolist (window (list (selected-window) peer))
+        (with-temp-buffer
+          (set-window-buffer window (current-buffer))
+          (insert (make-string (* 3 (window-body-width window)) ?x) "\nnext")
+          (git-islands-diff-mode 1)
+          (goto-char (point-min))
+          (should (= (vertical-motion 1 window) 1))
+          (should (> (point) (point-min)))
+          (should (= (line-number-at-pos) 1))
+          (git-islands-diff-mode -1))))))
 
 (ert-deftest git-islands-diff-header-fit-keeps-tooltip ()
   (cl-letf (((symbol-function 'string-pixel-width) #'string-width))

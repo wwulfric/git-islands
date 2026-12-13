@@ -262,7 +262,7 @@ on inline text also imports its background, covering the header beneath it.
 
 The commit message body keeps at least four frame text lines after layout
 changes; customize `git-islands-message-min-body-lines` (zero disables this).
-Diff temporarily disables soft wrapping so logical lines stay aligned, then
+Diff wraps long lines to the width of each pane and
 restores each buffer’s prior wrapping settings on exit. Highlight overlays and
 filler lines preserve the buffer’s default line-height and line-spacing. Narrow Diff headers
 shorten paths (full text in the tooltip) and retain essential navigation.
