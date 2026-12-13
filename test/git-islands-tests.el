@@ -745,6 +745,17 @@
       (should (equal (git-islands-entry-orig (car entries)) "README"))
       (should (equal (mapcar #'git-islands-entry-change entries) '(renamed added))))))
 
+(ert-deftest git-islands-commits-files-added-then-renamed ()
+  (git-islands-test-with-repo
+    (let ((initial (git-islands-test-git "rev-parse" "HEAD")))
+      (git-islands-test-git "mv" "README" "README.md")
+      (git-islands-test-git "commit" "-qm" "Rename")
+      (let* ((commits (list (git-islands-commit-create :hash "HEAD" :parents (list initial))
+                            (git-islands-commit-create :hash initial)))
+             (entries (git-islands-commits-files root commits)))
+        (should (equal (mapcar #'git-islands-entry-path entries) '("README.md" "src/a/b/deep.el")))
+        (should (equal (mapcar #'git-islands-entry-change entries) '(added added)))))))
+
 (ert-deftest git-islands-log-default-layout-leaves-room-for-author ()
   ;; Include the documented 180-column GUI demo and a smaller frame.
   ;; Reserve room for native scroll bars, fringes and divider rounding.

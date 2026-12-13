@@ -1108,15 +1108,16 @@ Each is (LABEL . FUNCTION); one commit has more, as IntelliJ's log."
           (setq git-islands-details-root root)
           (current-buffer)))))
 
-(defun git-islands-commit-files (root hash)
+(defun git-islands-commit-files (root hash &optional base)
   "Return the files COMMIT HASH of ROOT changed, as entries.
-A merge shows what it changed against its first parent."
+When BASE is given, compare its tree directly with HASH."
   (let ((items (split-string
                 (with-temp-buffer
                   (let ((default-directory root)
-                        (command (git-islands-command "diff-tree" "--no-commit-id" "-r" "-z" "-M"
-                                                      "--name-status" "--root" "-m" "--first-parent"
-                                                      hash)))
+                        (command (apply #'git-islands-command "diff-tree" "--no-commit-id"
+                                        "-r" "-z" "-M" "--name-status"
+                                        (if base (list base hash)
+                                          (list "--root" "-m" "--first-parent" hash)))))
                     (apply #'process-file (car command) nil t nil (cdr command))
                     (buffer-string)))
                 "\0" t))
@@ -1136,7 +1137,20 @@ A merge shows what it changed against its first parent."
 
 (defun git-islands-commits-files (root commits)
   "Return the files COMMITS of ROOT, newest first, changed, as entries.
-A file keeps the status its first change gave it, unless it is gone."
+For a continuous first-parent selection, return the net tree changes."
+  (if (and commits
+           (cl-every (lambda (newer older)
+                       (equal (car (git-islands-commit-parents newer))
+                              (git-islands-commit-hash older)))
+                     commits (cdr commits)))
+      (let* ((oldest (car (last commits)))
+             (base (or (car (git-islands-commit-parents oldest))
+                       (car (git-islands-lines root "hash-object" "-t" "tree" "/dev/null")))))
+        (git-islands-commit-files root (git-islands-commit-hash (car commits)) base))
+    (git-islands-log-disjoint-files root commits)))
+
+(defun git-islands-log-disjoint-files (root commits)
+  "Collect files touched by disjoint COMMITS without including skipped commits."
   (let ((files (make-hash-table :test #'equal))
         order)
     (dolist (commit (reverse commits))
