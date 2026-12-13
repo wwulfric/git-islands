@@ -74,6 +74,40 @@ windows retain their size and can be resized manually."
   :type '(choice (integer :tag "Lines") (float :tag "Fraction"))
   :group 'git-islands)
 
+(defcustom git-islands-message-layout 'compact
+  "Layout of the Commit tool window's message pane.
+`compact' keeps Amend and the commit buttons in the header line and
+applies `git-islands-mode-line-format' to the mode line, matching
+earlier versions.
+`footer' uses the three-layer layout: Amend last commit and message
+actions in the header line, a monospace message editor in the middle,
+and outlined Commit / Commit and Push buttons in the mode line."
+  :type '(choice (const :tag "Header actions (compact)" compact)
+                 (const :tag "Three-layer (header, body, footer mode line)" footer))
+  :group 'git-islands)
+
+(defcustom git-islands-message-footer-function #'identity
+  "Function wrapping the commit message footer mode-line format.
+Called with one mode-line format when `git-islands-message-layout' is
+`footer'; return the mode-line format to display.  A configuration that
+draws rounded window corners or custom mode-line chrome can wrap the
+footer here without replacing its buttons."
+  :type 'function
+  :group 'git-islands)
+
+(defcustom git-islands-message-extra-actions nil
+  "Extra actions rendered at the right end of the commit message header.
+Each item has the form (ICON COMMAND HELP):
+- ICON is an expui icon name such as \"actions/aiIntentionBulb\", or a
+  zero-argument function returning an icon name or rendered string.
+- COMMAND is an interactive command or a function called with the mouse
+  click event.
+- HELP is a tooltip string, or a zero-argument function returning one.
+
+Only registered items are rendered; none are bundled by default."
+  :type '(repeat (list (choice string function) function (choice string function)))
+  :group 'git-islands)
+
 (defcustom git-islands-side-window-hook nil
   "Hook run before a tool window takes the frame's left side.
 Called without arguments in the invoking buffer, after tool buffers are

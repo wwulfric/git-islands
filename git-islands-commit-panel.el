@@ -17,6 +17,8 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'face-remap)
+(require 'svg)
 (require 'magit-section)
 (require 'git-islands-core)
 (require 'git-islands-tree)
@@ -463,6 +465,8 @@ ACTION is a command, or a function called with the click event.")
 (defvar-local git-islands-message-draft nil "Message typed before Amend filled it.")
 (defvar-local git-islands-message-history-index -1)
 (defvar-local git-islands-message-placeholder nil)
+(defvar-local git-islands-message-footer-cookies nil
+  "Face remapping cookies styling the commit message footer mode line.")
 
 (defvar git-islands-message-mode-map
   (let ((map (make-sparse-keymap)))
@@ -471,32 +475,64 @@ ACTION is a command, or a function called with the click event.")
     (define-key map (kbd "C-c C-p") #'git-islands-message-commit-and-push)
     (define-key map (kbd "s-M-k") #'git-islands-message-commit-and-push)
     (define-key map (kbd "C-c C-a") #'git-islands-message-toggle-amend)
+    (define-key map (kbd "C-c C-r") #'git-islands-message-choose-history)
     (define-key map (kbd "M-p") #'git-islands-message-previous)
     (define-key map (kbd "M-n") #'git-islands-message-next)
     (define-key map (kbd "s-0") #'git-islands-commit-toggle)
     map)
   "Keys of the commit message.")
 
+(defun git-islands-message-footer-style (enable)
+  "Style the current buffer's mode line as the commit footer when ENABLE."
+  (dolist (cookie git-islands-message-footer-cookies)
+    (face-remap-remove-relative cookie))
+  (setq git-islands-message-footer-cookies nil)
+  (when enable
+    (let* ((background (and tool-islands-background-function
+                            (funcall tool-islands-background-function)))
+           (rule (face-foreground 'git-islands-message-rule nil t))
+           (spec `(:inherit git-islands-message-footer
+                   ,@(when background (list :background background))
+                   ,@(when (and (stringp rule)
+                                (not (string-prefix-p "unspecified" rule)))
+                       (list :overline rule)))))
+      (dolist (face '(mode-line mode-line-active mode-line-inactive))
+        (push (face-remap-add-relative face spec)
+              git-islands-message-footer-cookies)))))
+
+(defun git-islands-message-apply-mode-line ()
+  "Apply the mode line for `git-islands-message-layout' in this buffer."
+  (if (eq git-islands-message-layout 'footer)
+      (progn
+        (git-islands-message-footer-style t)
+        (setq-local mode-line-format '(:eval (git-islands-message-footer-line))))
+    (git-islands-message-footer-style nil)
+    (git-islands-set-mode-line)))
+
 (define-derived-mode git-islands-message-mode text-mode "Commit Message"
   "The message of the next commit, below the Commit panel."
   :interactive nil
-  (setq-local tab-line-exclude t
-              fill-column 72
-              ;; Keep the text off the window's edge, as the rows above are.
-              line-prefix (tool-islands-space tool-islands-row-inset)
-              wrap-prefix (tool-islands-space tool-islands-row-inset)
-              word-wrap t
-              truncate-lines nil
-              header-line-format '(:eval (tool-islands-header-line (git-islands-message-header))))
-  (git-islands-set-mode-line)
-  ;; The message is written in the interface font, as the rows above.
-  (face-remap-add-relative 'default 'tool-islands-text)
+  (let ((inset (if (display-graphic-p)
+                   (tool-islands-space tool-islands-row-inset)
+                 " ")))
+    (setq-local tab-line-exclude t
+                fill-column 72
+                ;; Keep the text off the window's edge, as the rows above are.
+                line-prefix inset
+                wrap-prefix inset
+                word-wrap t
+                truncate-lines nil
+                header-line-format '(:eval (tool-islands-header-line (git-islands-message-header)))))
+  (git-islands-message-apply-mode-line)
+  ;; Commit messages are edited in monospace so subject/body widths align.
+  (face-remap-add-relative 'default 'git-islands-message-text)
   (tool-islands-header-style t)
   (setq-local line-spacing 0.25)
   (add-hook 'after-change-functions #'git-islands-message-update-placeholder nil t)
-  ;; Air between the header's rule and the first line.
-  (let ((top (make-overlay 1 1 nil nil t)))
-    (overlay-put top 'before-string (propertize "\n" 'line-height 0.5)))
+  ;; Air between the header's rule and the first line in GUI frames.
+  (when (display-graphic-p)
+    (let ((top (make-overlay 1 1 nil nil t)))
+      (overlay-put top 'before-string (propertize "\n" 'line-height 0.5))))
   (git-islands-message-update-placeholder))
 
 (defun git-islands-message-buffer (root)
@@ -523,31 +559,361 @@ ACTION is a command, or a function called with the click event.")
     (setq git-islands-message-placeholder (make-overlay 1 1 nil t nil)))
   (overlay-put git-islands-message-placeholder 'before-string
                (when (= (buffer-size) 0)
-                 (propertize "Commit Message" 'face 'tool-islands-dim 'cursor t))))
+                 (propertize "Commit Message"
+                             'face 'git-islands-message-placeholder
+                             'cursor t))))
+
+(defun git-islands-message--space (pixels &optional tty-cols)
+  "Return horizontal space of PIXELS in GUI or TTY-COLS columns in TTY."
+  (if (display-graphic-p)
+      (tool-islands-space pixels)
+    (make-string (or tty-cols (if (> pixels 0) 1 0)) ?\s)))
+
+(defun git-islands-message--header-actions ()
+  "Return header icon actions: history followed by registered extra actions."
+  (cons '("general/history"
+          git-islands-message-choose-history
+          "Commit Message History (C-c C-r)")
+        (seq-filter #'consp git-islands-message-extra-actions)))
+
+(defun git-islands-message--tty-action-label (icon help &optional compact)
+  "Return a readable TTY label for an action with ICON and HELP.
+COMPACT non-nil returns a shorter form for narrow windows."
+  (let* ((word (cond
+                ((equal icon "general/history") "History")
+                ((equal icon "vcs/push") (if compact "P" "Push…"))
+                ((equal icon "vcs/commit") "Commit")
+                ((and (stringp help)
+                      (string-match "\\`[[:space:]]*\\([^[:space:]()]+\\)" help))
+                 (match-string 1 help))
+                ((stringp icon) (file-name-base icon))
+                (t "Action")))
+         (text (if (and compact (> (length word) 1))
+                   (upcase (substring word 0 1))
+                 word)))
+    (concat "[" text "]")))
+
+(defun git-islands-message--action-glyph (icon help &optional compact)
+  "Render ICON for a message header action, with a TTY fallback using HELP.
+COMPACT non-nil requests a shorter TTY label."
+  (cond
+   ((and (stringp icon) (get-text-property 0 'display icon))
+    icon)
+   ((expui-icons-svg-p)
+    (expui-icons-icon icon :face 'tool-islands-neutral-icon))
+   (t
+    (let ((fallback (and (stringp icon)
+                         (expui-icons-icon icon :face 'tool-islands-neutral-icon))))
+      (if (and (stringp fallback) (not (string-empty-p fallback)))
+          fallback
+        (propertize (git-islands-message--tty-action-label icon help compact)
+                    'face 'tool-islands-neutral-icon))))))
+
+(defun git-islands-message--action-button (entry &optional compact)
+  "Return a clickable header button for ENTRY (ICON COMMAND HELP)."
+  (pcase-let* ((`(,icon ,command ,help) entry)
+               (resolved-icon (if (functionp icon) (funcall icon) icon))
+               (resolved-help (if (functionp help) (funcall help) help))
+               (pad (if (display-graphic-p)
+                        (tool-islands-space tool-islands-toolbar-padding)
+                      ""))
+               (glyph (git-islands-message--action-glyph
+                       resolved-icon resolved-help compact)))
+    (when (and command glyph (not (string-empty-p glyph)))
+      (tool-islands-header-button command resolved-help pad glyph pad))))
+
+(defun git-islands-message--actions-bar (&optional compact actions)
+  "Return the right-aligned action icons for the commit message header.
+COMPACT uses shorter TTY labels.  ACTIONS overrides the action list."
+  (let* ((buttons (delq nil (mapcar (lambda (entry)
+                                      (git-islands-message--action-button entry compact))
+                                    (or actions (git-islands-message--header-actions)))))
+         (sep (if (display-graphic-p) "" " "))
+         (margin (if (display-graphic-p)
+                     (tool-islands-space tool-islands-toolbar-margin)
+                   " ")))
+    (concat (string-join buttons sep) margin)))
+
+(defun git-islands-message--amend-button (label)
+  "Return the Amend header control showing LABEL, or checkbox alone if nil."
+  (let ((checkbox (tool-islands-checkbox (if git-islands-message-amend 'on 'off))))
+    (apply #'tool-islands-header-button
+           #'git-islands-message-toggle-amend
+           "Amend the last commit (C-c C-a)"
+           (if label
+               (list checkbox (git-islands-message--space 6 1) label)
+             (list checkbox)))))
+
+(defun git-islands-message--at-right (left right)
+  "Return LEFT followed by right-aligned RIGHT."
+  (if (display-graphic-p)
+      (concat left (tool-islands-at-right right (tool-islands-line-end)))
+    (let* ((total (window-body-width nil t))
+           (gap (max 1 (- total (string-pixel-width left) (string-pixel-width right)))))
+      (concat left (make-string gap ?\s) right))))
+
+(defun git-islands-message-header-three-layer ()
+  "Return the three-layer commit message header.
+Left: Amend last commit (collapsing to Amend or checkbox on narrow panes).
+Right: history and registered `git-islands-message-extra-actions'."
+  (let* ((graphic (display-graphic-p))
+         (lead-px (if (> (tool-islands-line-end-inset) 0)
+                      (max 0 (- tool-islands-row-inset 8))
+                    tool-islands-row-inset))
+         (prefix (if graphic
+                     (concat (propertize " " 'face 'header-line
+                                         'display (tool-islands-header-space 0))
+                             (tool-islands-space lead-px))
+                   " "))
+         (room (max 0 (- (window-body-width nil t)
+                         (if graphic (+ lead-px (tool-islands-line-end-inset) 8 12) 3))))
+         (full-amend (git-islands-message--amend-button "Amend last commit"))
+         (short-amend (git-islands-message--amend-button "Amend"))
+         (bare-amend (git-islands-message--amend-button nil))
+         (full-actions (git-islands-message--actions-bar nil))
+         (compact-actions (if graphic full-actions
+                            (git-islands-message--actions-bar t)))
+         (pair
+          (cond
+           ((<= (+ (string-pixel-width full-amend)
+                   (string-pixel-width full-actions))
+                room)
+            (cons full-amend full-actions))
+           ((<= (+ (string-pixel-width short-amend)
+                   (string-pixel-width full-actions))
+                room)
+            (cons short-amend full-actions))
+           ((<= (+ (string-pixel-width short-amend)
+                   (string-pixel-width compact-actions))
+                room)
+            (cons short-amend compact-actions))
+           (t
+            (cons bare-amend compact-actions)))))
+    (git-islands-message--at-right (concat prefix (car pair)) (cdr pair))))
+
+(defun git-islands-message-header-compact ()
+  "Return the compact message header: Amend, optional extra actions, and buttons.
+Commit and Push keeps its label while there is room, as in IntelliJ."
+  (let* ((graphic (display-graphic-p))
+         (primary (tool-islands-button "Commit" #'git-islands-message-commit "Commit (s-RET)" t))
+         (push-label (tool-islands-button "Commit and Push…" #'git-islands-message-commit-and-push
+                                          "Commit and Push (s-M-k)"))
+         (amend (git-islands-message--amend-button "Amend"))
+         (gap (git-islands-message--space 6 1))
+         (extras (delq nil (mapcar (lambda (entry)
+                                     (git-islands-message--action-button entry (not graphic)))
+                                   (seq-filter #'consp git-islands-message-extra-actions))))
+         (extra-bar (when extras
+                      (concat (string-join extras (if graphic "" " ")) gap)))
+         (room (- (window-body-width nil t)
+                  (if graphic (+ tool-islands-row-inset (tool-islands-line-end-inset) 24) 4)
+                  (string-pixel-width amend)
+                  (if extra-bar (string-pixel-width extra-bar) 0)))
+         (push (if (> room (+ (string-pixel-width primary) (string-pixel-width push-label)
+                              (if graphic 6 1)))
+                   push-label
+                 (tool-islands-header-button
+                  #'git-islands-message-commit-and-push "Commit and Push (s-M-k)"
+                  (git-islands-message--action-glyph "vcs/push" "Push…" (not graphic)))))
+         (buttons (concat extra-bar primary gap push
+                          (if graphic (tool-islands-space tool-islands-toolbar-margin) " ")))
+         (prefix (if graphic
+                     (concat (propertize " " 'face 'header-line
+                                         'display (tool-islands-header-space 0))
+                             (tool-islands-space (- tool-islands-row-inset 2)))
+                   " ")))
+    (git-islands-message--at-right (concat prefix amend) buttons)))
 
 (defun git-islands-message-header ()
-  "Return the message's header: Amend, then the commit buttons.
-Commit and Push keeps its label while there is room, as in IntelliJ."
-  (let* ((primary (tool-islands-button "Commit" #'git-islands-message-commit "Commit (s-RET)" t))
-         (push-label (tool-islands-button "Commit and Push…" #'git-islands-message-commit-and-push
-                                         "Commit and Push (s-M-k)"))
-         (amend (tool-islands-header-button #'git-islands-message-toggle-amend
-                                           "Amend the last commit (C-c C-a)"
-                                           (tool-islands-checkbox (if git-islands-message-amend 'on 'off))
-                                           (tool-islands-space 6) "Amend"))
-         (gap (tool-islands-space 6))
-         (room (- (window-body-width nil t) tool-islands-row-inset
-                  (string-pixel-width amend) (tool-islands-line-end-inset) 24))
-         (push (if (> room (+ (string-pixel-width primary) (string-pixel-width push-label) 6))
-                   push-label
-                 (tool-islands-header-button #'git-islands-message-commit-and-push "Commit and Push (s-M-k)"
-                                            (expui-icons-icon "vcs/push"
-                                                              :face 'tool-islands-neutral-icon))))
-         (buttons (concat primary gap push (tool-islands-space tool-islands-toolbar-margin))))
-    (concat (propertize " " 'face 'header-line 'display (tool-islands-header-space 0))
-            (tool-islands-space (- tool-islands-row-inset 2))
-            amend
-            (tool-islands-at-right buttons (tool-islands-line-end)))))
+  "Return the commit message header for the active `git-islands-message-layout'."
+  (if (eq git-islands-message-layout 'footer)
+      (git-islands-message-header-three-layer)
+    (git-islands-message-header-compact)))
+
+(defvar git-islands-message-button-cache (make-hash-table :test #'equal)
+  "Cached SVG images for outlined commit message footer buttons.")
+
+(defun git-islands-message-footer-height ()
+  "Return the pixel height of the commit message footer mode line."
+  (max (+ (tool-islands-button-height) 10)
+       (ceiling (* 1.9 (frame-char-height)))))
+
+(defun git-islands-message--footer-ascent (height bar-height)
+  "Return `:ascent' percentage centering HEIGHT in a BAR-HEIGHT row (ascent 75)."
+  (max 0 (min 100 (round (* 100.0 (/ (+ (* 0.25 bar-height) (* 0.5 height))
+                                     (max 1.0 height)))))))
+
+(defun git-islands-message--button-border (face)
+  "Return the SVG border color of FACE as #RRGGBB."
+  (let* ((box (face-attribute face :box nil t))
+         (color (cond ((stringp box) box)
+                      ((listp box) (plist-get box :color))))
+         (fallback (if (eq (frame-parameter nil 'background-mode) 'dark)
+                       "#5A5D63" "#C7CBD1")))
+    (if (and (stringp color) (color-values color))
+        (tool-islands-svg-color color)
+      fallback)))
+
+(defun git-islands-message-button-image (label primary)
+  "Return an outlined rounded-rectangle SVG image for LABEL.
+PRIMARY selects `git-islands-message-primary-button' vs
+`git-islands-message-button'."
+  (let* ((face (if primary 'git-islands-message-primary-button
+                 'git-islands-message-button))
+         (background (tool-islands-face-color face :background
+                                              (tool-islands-card-color)))
+         (foreground (tool-islands-face-color face :foreground "#333333"))
+         (border (git-islands-message--button-border face))
+         (font (face-font 'tool-islands-text))
+         (size (if font (aref (font-info font) 2) 13))
+         (family (let ((family (face-attribute 'tool-islands-font :family nil t)))
+                   (if (stringp family) family "sans-serif")))
+         (height (tool-islands-button-height))
+         (bar-height (git-islands-message-footer-height))
+         (ascent (git-islands-message--footer-ascent height bar-height))
+         (radius (min (/ height 2.0) 6))
+         (padding tool-islands-button-padding)
+         (key (list label background foreground border family size
+                    height bar-height radius padding)))
+    (or (gethash key git-islands-message-button-cache)
+        (puthash
+         key
+         (let* ((width (+ (string-pixel-width
+                           (propertize label 'face 'tool-islands-text))
+                          (* 2 padding)))
+                (svg (svg-create width height)))
+           (svg-rectangle svg 0.5 0.5 (- width 1) (- height 1)
+                          :rx radius :ry radius
+                          :fill background :stroke border :stroke-width 1)
+           (svg-text svg label :x (/ width 2.0) :y (/ height 2.0)
+                     :text-anchor "middle" :dominant-baseline "central"
+                     :font-family family :font-size size :fill foreground)
+           (svg-image svg :ascent ascent :scale 1))
+         git-islands-message-button-cache))))
+
+(defun git-islands-message-mode-line-button (action help &rest strings)
+  "Return STRINGS as a mode-line button running ACTION, with tooltip HELP.
+ACTION is a command, or a function called with the click event; it runs
+in the clicked window."
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line down-mouse-1]
+                (lambda (event)
+                  (interactive "e")
+                  (when-let* ((window (posn-window (event-start event))))
+                    (when (window-live-p window)
+                      (select-window window)))
+                  (if (commandp action)
+                      (call-interactively (setq this-command action))
+                    (funcall action event))))
+    (define-key map [mode-line mouse-1] #'ignore)
+    (propertize (apply #'concat strings)
+                'local-map map 'help-echo help 'pointer 'hand
+                'mouse-face 'tool-islands-toolbar-hover)))
+
+(defun git-islands-message-footer-button (label action help &optional primary)
+  "Return an outlined footer button LABEL running ACTION, with tooltip HELP.
+PRIMARY selects `git-islands-message-primary-button'."
+  (let ((body (if (expui-icons-svg-p)
+                  (propertize label 'display
+                              (git-islands-message-button-image label primary))
+                (propertize (concat "[" label "]")
+                            'face (if primary 'git-islands-message-primary-button
+                                    'git-islands-message-button)))))
+    (git-islands-message-mode-line-button action help body)))
+
+(defun git-islands-message-footer-icon-button (icon tty-label action help)
+  "Return a compact footer icon button for ICON, with TTY-LABEL fallback."
+  (let* ((bar-height (git-islands-message-footer-height))
+         (icon-ascent (git-islands-message--footer-ascent expui-icons-height bar-height))
+         (body (if (expui-icons-svg-p)
+                   (concat (tool-islands-space tool-islands-toolbar-padding)
+                           (expui-icons-icon icon
+                                             :face 'tool-islands-neutral-icon
+                                             :ascent icon-ascent)
+                           (tool-islands-space tool-islands-toolbar-padding))
+                 (propertize (concat "[" tty-label "]")
+                             'face 'git-islands-message-button))))
+    (git-islands-message-mode-line-button action help body)))
+
+(defun git-islands-message-footer ()
+  "Return the commit message footer: outlined Commit and Commit and Push buttons.
+Collapses gracefully on narrow windows in both GUI and TTY frames."
+  (let* ((graphic (display-graphic-p))
+         (bar-height (and graphic (git-islands-message-footer-height)))
+         (rule-inset (if graphic 8 0))
+         (lead-after (if graphic (max 0 (- tool-islands-row-inset rule-inset)) 1))
+         (prefix
+          (if graphic
+              (concat (propertize " " 'face '(:box nil :overline nil :underline nil)
+                                  'display `(space :width (,rule-inset)
+                                                   :height (,bar-height)
+                                                   :ascent 75))
+                      (when (> lead-after 0) (tool-islands-space lead-after)))
+            " "))
+         (gap (git-islands-message--space 8 1))
+         (room (max 0 (- (window-body-width nil t)
+                         (if graphic
+                             (+ tool-islands-row-inset (tool-islands-line-end-inset)
+                                tool-islands-toolbar-margin)
+                           2))))
+         (commit-full (git-islands-message-footer-button
+                       "Commit" #'git-islands-message-commit
+                       "Commit (C-c C-c / s-RET)" t))
+         (push-full (git-islands-message-footer-button
+                     "Commit and Push…" #'git-islands-message-commit-and-push
+                     "Commit and Push (C-c C-p / s-M-k)"))
+         (push-short (unless graphic
+                       (git-islands-message-footer-button
+                        "Push…" #'git-islands-message-commit-and-push
+                        "Commit and Push (C-c C-p / s-M-k)")))
+         (push-compact (git-islands-message-footer-icon-button
+                        "vcs/push" "Push"
+                        #'git-islands-message-commit-and-push
+                        "Commit and Push (C-c C-p / s-M-k)"))
+         (commit-compact (git-islands-message-footer-icon-button
+                          "vcs/commit" "C"
+                          #'git-islands-message-commit
+                          "Commit (C-c C-c / s-RET)"))
+         (push-tiny (git-islands-message-footer-icon-button
+                     "vcs/push" "P"
+                     #'git-islands-message-commit-and-push
+                     "Commit and Push (C-c C-p / s-M-k)"))
+         (pair
+          (cond
+           ((<= (+ (string-pixel-width commit-full)
+                   (string-pixel-width gap)
+                   (string-pixel-width push-full))
+                room)
+            (cons commit-full push-full))
+           ((and push-short
+                 (<= (+ (string-pixel-width commit-full)
+                        (string-pixel-width gap)
+                        (string-pixel-width push-short))
+                     room))
+            (cons commit-full push-short))
+           ((<= (+ (string-pixel-width commit-full)
+                   (string-pixel-width gap)
+                   (string-pixel-width push-compact))
+                room)
+            (cons commit-full push-compact))
+           (t
+            (cons commit-compact push-tiny)))))
+    (concat prefix (car pair) gap (cdr pair))))
+
+(defun git-islands-message-footer-line ()
+  "Return the commit message footer via `git-islands-message-footer-function'."
+  (funcall git-islands-message-footer-function (git-islands-message-footer)))
+
+(defun git-islands-message--refresh-appearance (&rest _)
+  "Clear cached footer button images and reapply footer face remappings."
+  (clrhash git-islands-message-button-cache)
+  (dolist (buffer (git-islands-message-buffers))
+    (with-current-buffer buffer
+      (when (eq git-islands-message-layout 'footer)
+        (git-islands-message-footer-style t)))))
+
+(add-hook 'enable-theme-functions #'git-islands-message--refresh-appearance)
+(add-hook 'after-setting-font-hook #'git-islands-message--refresh-appearance)
 
 (defun git-islands-message-text ()
   "Return the message without surrounding blank lines."
@@ -590,6 +956,39 @@ it off brings back what was typed before."
   "Replace the message with a later commit's message."
   (interactive)
   (git-islands-message-history-step -1))
+
+(defun git-islands-message--history-entries ()
+  "Return `git-islands-message-history' as an alist of (LABEL . MESSAGE)."
+  (let ((counts (make-hash-table :test #'equal))
+        entries)
+    (dolist (message git-islands-message-history)
+      (let* ((lines (split-string message "\n"))
+             (subject (string-trim (or (car lines) "")))
+             (base (concat (if (string-empty-p subject) "(empty)" subject)
+                           (when (cdr lines) " …")))
+             (seen (1+ (gethash base counts 0)))
+             (label (if (= seen 1) base (format "%s (%d)" base seen))))
+        (puthash base seen counts)
+        (push (cons label message) entries)))
+    (nreverse entries)))
+
+(defun git-islands-message-choose-history ()
+  "Choose a previous commit message from `git-islands-message-history'."
+  (interactive)
+  (unless git-islands-message-history
+    (user-error "No commit message history"))
+  (let* ((entries (git-islands-message--history-entries))
+         (table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      '(metadata (display-sort-function . identity)
+                                 (cycle-sort-function . identity))
+                    (complete-with-action action entries string pred))))
+         (choice (completing-read "Commit message history: " table nil t))
+         (message (cdr (assoc choice entries))))
+    (when message
+      (setq git-islands-message-history-index
+            (or (cl-position message git-islands-message-history :test #'equal) -1))
+      (git-islands-message-set message))))
 
 (defun git-islands-message-commit (&optional push)
   "Commit the checked files with this message; then push if PUSH."
