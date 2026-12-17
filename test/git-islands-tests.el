@@ -102,6 +102,22 @@
                                           (git-islands-default-mode-line)))))))
         (kill-buffer buffer)))))
 
+(ert-deftest git-islands-message-wraps-in-narrow-side-window ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let ((window (split-window nil -24 'left))
+          (truncate-partial-width-windows 50)
+          (message-text "Wrap a long subject at word boundaries in a narrow commit pane"))
+      (with-temp-buffer
+        (git-islands-message-mode)
+        (git-islands-message-set message-text)
+        (set-window-buffer window (current-buffer))
+        (with-selected-window window
+          (should-not (truncated-partial-width-window-p))
+          (should word-wrap)
+          (should (> (count-screen-lines) 1))
+          (should (equal (git-islands-message-text) message-text)))))))
+
 (ert-deftest git-islands-message-initial-height-and-manual-resize ()
   (git-islands-test-with-repo
     (save-window-excursion
@@ -285,6 +301,39 @@
       (should (equal (git-islands-status-branch status) "main"))
       (should (eq (git-islands-entry-checkbox-state (git-islands-test-entry status "README")) 'partial))
       (should (eq (git-islands-entry-change (git-islands-test-entry status "new/file.txt")) 'untracked)))))
+
+(ert-deftest git-islands-commit-heading-checkbox-clicks ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (git-islands-test-write "src/a/b/deep.el" "changed too\n")
+    (git-islands-test-fetch root)
+    (save-window-excursion
+      (switch-to-buffer (git-islands-commit-buffer root))
+      (cl-labels
+          ((click (label expected)
+             (let* ((pos (save-excursion
+                           (goto-char (point-min))
+                           (search-forward label)
+                           (pos-bol)))
+                    (action (key-binding [mouse-1] nil nil pos)))
+               (should (commandp action))
+               (should-not (eq action #'ignore))
+               (should-not (eq action (key-binding [mouse-1] nil nil (1+ pos))))
+               ;; A chevron drawn before the first glyph has the same POS.
+               (let ((before (git-islands-entries-checkbox-state
+                              (get-text-property pos 'git-islands-entries))))
+                 (funcall action (list 'mouse-1 (list (selected-window) pos '(0 . 0) 0 '("▾" . 0))))
+                 (should (eq (git-islands-entries-checkbox-state (git-islands-commit-entries))
+                             before)))
+               (funcall action (list 'mouse-1 (list (selected-window) pos '(0 . 0) 0)))
+               (git-islands-test-fetch root)
+               (should (equal (git-islands-test-git "diff" "--cached" "--name-only")
+                              expected)))))
+        (click "src/a/b" "src/a/b/deep.el")
+        (click "Changes" "README\nsrc/a/b/deep.el")
+        (click "src/a/b" "README")
+        (click "Changes" "README\nsrc/a/b/deep.el")
+        (click "Changes" "")))))
 
 (ert-deftest git-islands-commit-panel-stages-and-commits ()
   (git-islands-test-with-repo

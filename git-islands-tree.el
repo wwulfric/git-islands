@@ -77,11 +77,23 @@
                                   (git-islands-file-label entry flat))
                           'git-islands-entries (list entry) 'git-islands-entry entry))))
 
+(defun git-islands-tree-insert-heading (depth label)
+  "Insert a folding row at DEPTH, keeping LABEL's checkbox clickable."
+  (let ((start (point)))
+    (tool-islands-row depth label)
+    (magit-insert-heading)
+    ;; Magit replaces the heading's text keymap when the section closes.
+    ;; Only the checkbox glyph needs its own mouse bindings.
+    (when-let* ((map (get-text-property 0 'keymap label)))
+      (let ((box (make-overlay start (1+ start))))
+        (overlay-put box 'evaporate t)
+        (overlay-put box 'keymap map)))))
+
 (defun git-islands-tree-insert-node (node depth checkbox)
   "Insert folder NODE's row DEPTH levels deep, then what it holds."
   (let ((entries (git-islands-tree-entries node)))
     (magit-insert-section (git-islands-dir (car node))
-                          (tool-islands-row
+                          (git-islands-tree-insert-heading
                            depth
                            (propertize
                             (concat (git-islands-tree-checkbox checkbox entries)
@@ -89,7 +101,6 @@
                                     (tool-islands-fit (car node))
                                     (propertize (format "  %d" (length entries)) 'face 'tool-islands-dim))
                             'git-islands-entries entries))
-                          (magit-insert-heading)
                           (git-islands-tree-insert-children node (1+ depth) checkbox))))
 
 (defun git-islands-tree-insert-children (node depth checkbox)
@@ -112,7 +123,7 @@
   "Insert group TYPE named TITLE, then ENTRIES by folder if GROUPED.
 EMPTY is shown after the title when there are no entries."
   (magit-insert-section (git-islands-group type)
-                        (tool-islands-row
+                        (git-islands-tree-insert-heading
                          0
                          (propertize
                           (concat (if entries
@@ -127,7 +138,6 @@ EMPTY is shown after the title when there are no entries."
                                                 (concat "  " (or empty "")))
                                               'face 'tool-islands-dim))
                           'git-islands-entries entries))
-                        (magit-insert-heading)
                         (git-islands-tree-insert-entries entries 1 grouped checkbox)))
 
 (provide 'git-islands-tree)

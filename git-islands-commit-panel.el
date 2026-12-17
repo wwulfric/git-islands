@@ -109,11 +109,18 @@
 (defun git-islands-commit-checkbox (entries)
   "Return a checkbox showing whether ENTRIES are staged, toggling them."
   (tool-islands-checkbox (git-islands-entries-checkbox-state entries)
-                        (lambda (event)
-                          (interactive "e")
-                          (mouse-set-point event)
-                          (git-islands-commit-include))
+                        #'git-islands-commit-click-checkbox
                         "Include in commit"))
+
+(defun git-islands-commit-click-checkbox (event)
+  "Toggle the checkbox at EVENT, ignoring clicks on the row prefix."
+  (interactive "e")
+  (mouse-set-point event)
+  ;; The chevron's before-string shares the checkbox's buffer position.
+  ;; The checkbox itself is an image or a display string on terminals.
+  (let ((string (car (posn-string (event-start event)))))
+    (when (or (null string) (equal string (get-text-property (pos-bol) 'display)))
+      (git-islands-commit-include))))
 
 (defun git-islands-commit-entry-checkbox (entries)
   "Return the checkbox of a row listing ENTRIES, or nil for conflicts."
@@ -522,6 +529,7 @@ ACTION is a command, or a function called with the click event.")
                 wrap-prefix inset
                 word-wrap t
                 truncate-lines nil
+                truncate-partial-width-windows nil
                 header-line-format '(:eval (tool-islands-header-line (git-islands-message-header)))))
   (git-islands-message-apply-mode-line)
   ;; Commit messages are edited in monospace so subject/body widths align.
