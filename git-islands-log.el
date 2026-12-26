@@ -348,8 +348,18 @@ Filtering by user or text leaves gaps the graph cannot join."
        (list "--branches" "--remotes" "--tags" "HEAD"))
      (when-let* ((path (plist-get filters :path))) (list "--" path)))))
 
+(defun git-islands-log-cancel-details ()
+  "Cancel a delayed or in-flight read for the previous selection."
+  (when git-islands-log-details-timer
+    (cancel-timer git-islands-log-details-timer)
+    (setq git-islands-log-details-timer nil))
+  (when-let* ((root git-islands-log-root)
+              (details (get-buffer (git-islands-log-details-name root))))
+    (with-current-buffer details (git-islands-details-stop))))
+
 (defun git-islands-log-stop ()
-  "Stop reading commits."
+  "Stop reading commits and their details."
+  (git-islands-log-cancel-details)
   (when (process-live-p git-islands-log-process)
     (set-process-sentinel git-islands-log-process #'ignore)
     (delete-process git-islands-log-process))
@@ -722,6 +732,20 @@ Rows outside the viewport are fitted on demand when scrolled into view."
     (goto-char git-islands-log-row))
   (setq git-islands-log-command-row (pos-bol)))
 
+(defun git-islands-log-click-p ()
+  "Whether this command explicitly selects a row with the mouse."
+  (memq this-command '(tool-islands-mouse-select mouse-set-point mouse-drag-region)))
+
+(defun git-islands-log-show-details (log)
+  "Load the current selection of LOG in its details pane."
+  (when (buffer-live-p log)
+    (with-current-buffer log
+      (setq git-islands-log-details-timer nil)
+      (when-let* ((root git-islands-log-root)
+                  (details (get-buffer (git-islands-log-details-name root))))
+        (let ((shown git-islands-log-shown))
+          (with-current-buffer details (git-islands-details-render shown)))))))
+
 (defun git-islands-log-after-command ()
   "Highlight the selected rows and show their commits in the details pane."
   ;; Scrolling and redisplay may move point into the viewport.  Neither
@@ -730,11 +754,12 @@ Rows outside the viewport are fitted on demand when scrolled into view."
             (and (not (git-islands-log-scroll-command-p))
                  (or (and git-islands-log-command-row
                           (/= (pos-bol) git-islands-log-command-row))
-                     (memq this-command '(mouse-set-point mouse-drag-region
-                                          next-line previous-line
+                     (git-islands-log-click-p)
+                     (memq this-command '(next-line previous-line
                                           beginning-of-buffer end-of-buffer))
                      (memq this-command git-islands-log-selecting-commands))))
-    (unless (or (eql (pos-bol) git-islands-log-row)
+    (unless (or (and (eql (pos-bol) git-islands-log-row)
+                     (not (git-islands-log-click-p)))
                 (memq this-command git-islands-log-selecting-commands))
       (setq git-islands-log-marked nil
             git-islands-log-anchor nil))
@@ -746,19 +771,16 @@ Rows outside the viewport are fitted on demand when scrolled into view."
   (let* ((commits (delq nil (mapcar (lambda (row) (get-text-property row 'git-islands-commit))
                                     (git-islands-log-selected-rows))))
          (shown (if (cdr commits) commits (car commits))))
-    (unless (equal (git-islands-log-show-key shown) (git-islands-log-show-key git-islands-log-shown))
+    (when (or (and git-islands-log-details-timer (git-islands-log-click-p))
+              (not (equal (git-islands-log-show-key shown)
+                          (git-islands-log-show-key git-islands-log-shown))))
       (setq git-islands-log-shown shown)
-      ;; Moving quickly through the rows reads only the commit stopped at.
-      (when (timerp git-islands-log-details-timer)
-        (cancel-timer git-islands-log-details-timer))
-      (let ((root git-islands-log-root))
+      (git-islands-log-cancel-details)
+      ;; A click is an explicit choice.  Coalesce keyboard navigation.
+      (if (git-islands-log-click-p)
+          (git-islands-log-show-details (current-buffer))
         (setq git-islands-log-details-timer
-              (run-with-idle-timer
-               0.05 nil
-               (lambda ()
-                 (when-let* ((details (get-buffer (git-islands-log-details-name root))))
-                   (with-current-buffer details
-                     (git-islands-details-render shown))))))))))
+              (run-with-idle-timer 0.05 nil #'git-islands-log-show-details (current-buffer)))))))
 
 (defun git-islands-log-on-status (root)
   "Read ROOT's log again once its HEAD moved, keeping the selected commit."
@@ -1072,6 +1094,10 @@ Each is (LABEL . FUNCTION); one commit has more, as IntelliJ's log."
 (defvar-local git-islands-details-commit nil
   "Commit the pane shows, or the list of commits, newest first, when several.")
 (defvar-local git-islands-details-width nil "Pane width the message was broken for.")
+(defvar-local git-islands-details-process nil "Git process reading the current selection.")
+(defvar-local git-islands-details-draw-timer nil "Retry an interrupted file tree draw.")
+(defvar-local git-islands-details-entries nil "File entries for the current selection.")
+(defvar-local git-islands-details-text nil "Formatted message for the current commit.")
 
 (defvar git-islands-details-mode-map
   (let ((map (make-sparse-keymap)))
@@ -1093,6 +1119,7 @@ Each is (LABEL . FUNCTION); one commit has more, as IntelliJ's log."
               magit-section-visibility-indicators nil)
   ;; File rows fit; the message is broken into rows as wide as the pane.
   (tool-islands-view-setup)
+  (add-hook 'kill-buffer-hook #'git-islands-details-stop nil t)
   (add-hook 'window-size-change-functions #'git-islands-details-resized nil t)
   (setq-local tool-islands-refit-function #'git-islands-details-resized)
   (setq-local header-line-format '(:eval (tool-islands-header-line (git-islands-details-header))))
@@ -1108,19 +1135,20 @@ Each is (LABEL . FUNCTION); one commit has more, as IntelliJ's log."
           (setq git-islands-details-root root)
           (current-buffer)))))
 
+(defun git-islands-commit-files-args (hash &optional base)
+  "Return the diff-tree arguments for HASH, optionally relative to BASE."
+  (append '("diff-tree" "--no-commit-id" "-r" "-z" "-M" "--name-status")
+          (if base (list base hash) (list "--root" "-m" "--first-parent" hash))))
+
 (defun git-islands-commit-files (root hash &optional base)
   "Return the files COMMIT HASH of ROOT changed, as entries.
 When BASE is given, compare its tree directly with HASH."
-  (let ((items (split-string
-                (with-temp-buffer
-                  (let ((default-directory root)
-                        (command (apply #'git-islands-command "diff-tree" "--no-commit-id"
-                                        "-r" "-z" "-M" "--name-status"
-                                        (if base (list base hash)
-                                          (list "--root" "-m" "--first-parent" hash)))))
-                    (apply #'process-file (car command) nil t nil (cdr command))
-                    (buffer-string)))
-                "\0" t))
+  (git-islands-parse-commit-files
+   (or (apply #'git-islands-string root (git-islands-commit-files-args hash base)) "")))
+
+(defun git-islands-parse-commit-files (output)
+  "Return file entries from NUL-delimited diff-tree OUTPUT."
+  (let ((items (split-string output "\0" t))
         entries)
     (while items
       (let* ((status (pop items))
@@ -1165,12 +1193,9 @@ For a continuous first-parent selection, return the net tree changes."
                    files))))
     (mapcar (lambda (path) (gethash path files)) (nreverse order))))
 
-(defun git-islands-details-message (commit)
-  "Return COMMIT's message, its subject in the titles' weight."
-  (let* ((message (string-trim-right
-                   (or (git-islands-string git-islands-details-root "log" "-1" "--format=%B"
-                                           (git-islands-commit-hash commit))
-                       "")))
+(defun git-islands-details-message (text)
+  "Format commit message TEXT with its subject in the titles' weight."
+  (let* ((message (string-trim-right text))
          ;; Lines broken for 72 columns join again, so the pane, narrower or
          ;; wider, breaks them for itself; blank lines and list items stay.
          (message (replace-regexp-in-string
@@ -1181,11 +1206,7 @@ For a continuous first-parent selection, return the net tree changes."
             (substring message end))))
 
 (defun git-islands-details-render-several (commits)
-  "Show the files COMMITS, newest first, changed, and their subjects."
-  (let ((entries (git-islands-commits-files git-islands-details-root commits)))
-    (if entries
-        (git-islands-tree-insert-entries entries 0 t nil)
-      (tool-islands-row 0 (propertize "No changed files" 'face 'tool-islands-dim))))
+  "Show the count and subjects of COMMITS, newest first."
   (tool-islands-row 0 "")
   (tool-islands-row 0 (propertize (format "%d commits" (length commits)) 'face 'tool-islands-dim))
   (dolist (commit commits)
@@ -1193,45 +1214,112 @@ For a continuous first-parent selection, return the net tree changes."
                                         'face 'tool-islands-dim)
                           "  " (git-islands-commit-subject commit))))
 
+(defun git-islands-details-stop ()
+  "Discard any pending read, including a queued exit notification."
+  (when git-islands-details-draw-timer
+    (cancel-timer git-islands-details-draw-timer)
+    (setq git-islands-details-draw-timer nil))
+  (when git-islands-details-process
+    (set-process-sentinel git-islands-details-process #'ignore)
+    (delete-process git-islands-details-process)
+    (setq git-islands-details-process nil)))
+
+(defun git-islands-details-read (args then)
+  "Read Git ARGS in the background and pass the output to THEN in this pane."
+  (let ((pane (current-buffer))
+        (default-directory git-islands-details-root)
+        chunks)
+    (setq git-islands-details-process
+          (make-process
+           :name "git-islands-details" :noquery t :connection-type 'pipe
+           :coding 'utf-8-unix :file-handler t
+           :command (apply #'git-islands-command args)
+           :filter (lambda (_process output) (push output chunks))
+           :sentinel
+           (lambda (process _event)
+             (when (and (memq (process-status process) '(exit signal))
+                        (buffer-live-p pane))
+               (with-current-buffer pane
+                 (when (eq process git-islands-details-process)
+                   (setq git-islands-details-process nil)
+                   (if (zerop (process-exit-status process))
+                       (funcall then (apply #'concat (nreverse chunks)))
+                     (git-islands-details-redraw "Could not read commit"))))))))))
+
 (defun git-islands-details-render (commit)
-  "Show COMMIT's changed files and message.
-COMMIT can be a list of commits, newest first, when several are selected."
-  (let ((inhibit-read-only t))
-    (setq git-islands-details-commit commit)
+  "Load COMMIT's changed files and message, or a list of selected commits."
+  (git-islands-details-stop)
+  (setq git-islands-details-commit commit
+        git-islands-details-entries nil
+        git-islands-details-text nil)
+  (cond
+   ((null commit) (git-islands-details-redraw "Select a commit"))
+   ((consp commit)
+    (setq git-islands-details-entries (git-islands-commits-files git-islands-details-root commit))
+    (git-islands-details-redraw))
+   (t
+    (git-islands-details-redraw (git-islands-commit-subject commit))
+    (let ((hash (git-islands-commit-hash commit)))
+      (git-islands-details-read
+       (git-islands-commit-files-args hash)
+       (lambda (files)
+         (git-islands-details-read
+          (list "log" "-1" "--format=%B" hash)
+          (lambda (text)
+            (setq git-islands-details-entries (git-islands-parse-commit-files files)
+                  git-islands-details-text (git-islands-details-message text))
+            (git-islands-details-draw-when-ready)))))))))
+
+(defun git-islands-details-draw-when-ready ()
+  "Let new input interrupt building a large file tree."
+  (setq git-islands-details-draw-timer nil)
+  (if (length< git-islands-details-entries 100)
+      (git-islands-details-redraw)
+    (unless (eq (while-no-input (git-islands-details-redraw) 'done) 'done)
+      ;; Never leave a partial Magit section tree available to file actions.
+      (git-islands-details-redraw (git-islands-commit-subject git-islands-details-commit))
+      (let ((pane (current-buffer)))
+        (setq git-islands-details-draw-timer
+              (run-with-idle-timer
+               0.05 nil
+               (lambda ()
+                 (when (buffer-live-p pane)
+                   (with-current-buffer pane (git-islands-details-draw-when-ready))))))))))
+
+(defun git-islands-details-redraw (&optional notice)
+  "Draw the loaded selection or a temporary NOTICE without running Git."
+  (let ((inhibit-read-only t)
+        (commit git-islands-details-commit)
+        (window (get-buffer-window (current-buffer))))
+    (setq git-islands-details-width (and window (window-body-width window t)))
     (erase-buffer)
     (setq magit-root-section nil)
     (magit-insert-section (git-islands-details)
-                          (cond
-                           ((not commit)
-                            (tool-islands-row 0 (propertize "Select a commit" 'face 'tool-islands-dim)))
-                           ((consp commit)
-                            (git-islands-details-render-several commit))
-                           (t
-                            ;; The files first, as IntelliJ's details pane; the subject is below.
-                            (let ((entries (git-islands-commit-files git-islands-details-root (git-islands-commit-hash commit))))
-                              (if entries
-                                  (git-islands-tree-insert-entries entries 0 t nil)
-                                (tool-islands-row 0 (propertize "No changed files" 'face 'tool-islands-dim))))
-                            (tool-islands-row 0 "")
-                            (let ((window (get-buffer-window (current-buffer))))
-                              (setq git-islands-details-width (and window (window-body-width window t)))
-                              (dolist (line (tool-islands-wrap (git-islands-details-message commit)
-                                                              (- (or git-islands-details-width 320)
-                                                                 tool-islands-row-inset (tool-islands-fit-margin))))
-                                (tool-islands-row 0 line)))
-                            (tool-islands-row 0 "")
-                            ;; One fact a row, so a narrow pane wraps none of them.
-                            (tool-islands-row 0 (propertize (git-islands-commit-author commit) 'face 'tool-islands-dim)
-                                                  (propertize (concat "  <" (git-islands-commit-email commit) ">")
-                                                              'face 'tool-islands-dim))
-                            (tool-islands-row 0 (propertize (format-time-string "%Y/%m/%d %H:%M"
-                                                                                    (git-islands-commit-time commit))
-                                                                'face 'tool-islands-dim)
-                                                  "  "
-                                                  (propertize (substring (git-islands-commit-hash commit) 0 8)
-                                                              'face 'tool-islands-dim))
-                            (when (git-islands-commit-refs commit)
-                              (tool-islands-row 0 (git-islands-log-ref-labels (git-islands-commit-refs commit) t))))))
+      (cond
+       (notice (tool-islands-row 0 (propertize notice 'face 'tool-islands-dim)))
+       (git-islands-details-entries
+        (git-islands-tree-insert-entries git-islands-details-entries 0 t nil))
+       (t (tool-islands-row 0 (propertize "No changed files" 'face 'tool-islands-dim))))
+      (unless notice
+        (if (consp commit)
+            (git-islands-details-render-several commit)
+          (tool-islands-row 0 "")
+          (dolist (line (tool-islands-wrap git-islands-details-text
+                                           (- (or git-islands-details-width 320)
+                                              tool-islands-row-inset (tool-islands-fit-margin))))
+            (tool-islands-row 0 line))
+          (tool-islands-row 0 "")
+          (tool-islands-row 0 (propertize (git-islands-commit-author commit) 'face 'tool-islands-dim)
+                            (propertize (concat "  <" (git-islands-commit-email commit) ">")
+                                        'face 'tool-islands-dim))
+          (tool-islands-row 0 (propertize (format-time-string "%Y/%m/%d %H:%M"
+                                                            (git-islands-commit-time commit))
+                                        'face 'tool-islands-dim)
+                            "  "
+                            (propertize (substring (git-islands-commit-hash commit) 0 8)
+                                        'face 'tool-islands-dim))
+          (when (git-islands-commit-refs commit)
+            (tool-islands-row 0 (git-islands-log-ref-labels (git-islands-commit-refs commit) t))))))
     (tool-islands-draw-chevrons)
     (goto-char (point-min))
     (tool-islands-fit-rows)
@@ -1240,8 +1328,10 @@ COMMIT can be a list of commits, newest first, when several are selected."
 (defun git-islands-details-resized (window)
   "Break the message again when WINDOW, showing the pane, changed width."
   (with-current-buffer (window-buffer window)
-    (unless (eql (window-body-width window t) git-islands-details-width)
-      (git-islands-details-render git-islands-details-commit))))
+    (when (and git-islands-details-text
+               (not git-islands-details-draw-timer)
+               (not (eql (window-body-width window t) git-islands-details-width)))
+      (git-islands-details-redraw))))
 
 (defun git-islands-details-header ()
   "Return the details pane's header."

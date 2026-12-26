@@ -589,6 +589,11 @@
   (with-timeout (15 (error "Log timed out"))
     (while git-islands-log-process (accept-process-output nil 0.05))))
 
+(defun git-islands-test-details-wait ()
+  "Wait for the current details pane to finish reading."
+  (with-timeout (10 (error "Commit details timed out"))
+    (while git-islands-details-process (accept-process-output nil 0.05))))
+
 (ert-deftest git-islands-log-lists-and-filters-commits ()
   (git-islands-test-with-repo
     (git-islands-test-git "checkout" "-q" "-b" "side")
@@ -623,6 +628,7 @@
         ;; The pane updates once moving stops: run that idle timer now.
         (timer-event-handler git-islands-log-details-timer)
         (with-current-buffer details
+          (git-islands-test-details-wait)
           (should (string-match-p "README" (buffer-string)))
           (should (string-match-p "deep.el" (buffer-string)))
           (should (string-match-p "src/a/b" (buffer-string)))))
@@ -707,6 +713,61 @@
       (should-not git-islands-log-marked)
       (should (equal (mapcar #'git-islands-commit-subject (git-islands-log-selected)) '("Initial"))))))
 
+(ert-deftest git-islands-log-click-replaces-pending-details ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "new.txt" "new\n")
+    (git-islands-test-git "add" ".")
+    (git-islands-test-git "commit" "-qm" "Second" "-m" "Body of second")
+    (let ((details (git-islands-details-buffer root)))
+      (with-current-buffer (git-islands-log-buffer root)
+        (git-islands-test-log-wait)
+        ;; A click from another window can arrive without this buffer's
+        ;; pre-command hook, or land on point after scrolling.
+        (let ((this-command (key-binding [down-mouse-1])))
+          (should (eq this-command 'tool-islands-mouse-select))
+          (goto-char (point-min))
+          (forward-line 1)
+          (git-islands-log-after-command)
+          (should-not git-islands-log-details-timer)
+          (let ((first (buffer-local-value 'git-islands-details-process details)))
+            (should (processp first))
+            (goto-char (point-min))
+            (git-islands-log-after-command)
+            (should-not (process-live-p first))
+            (with-current-buffer details
+              (should (equal (git-islands-commit-subject git-islands-details-commit) "Second"))
+              (git-islands-test-details-wait)
+              (should (string-match-p "new.txt" (buffer-string)))
+              (should (string-match-p "Body of second" (buffer-string)))
+              (should-not (string-match-p "README" (buffer-string))))))))))
+
+(ert-deftest git-islands-log-interrupted-tree-follows-selection ()
+  (with-temp-buffer
+    (git-islands-details-mode)
+    (setq git-islands-details-commit
+          (git-islands-commit-create :hash "01234567" :subject "Large change"
+                                     :author "Test" :email "test@example.invalid" :time 1)
+          git-islands-details-text "Large change"
+          git-islands-details-entries
+          (cl-loop for i below 101 collect
+                   (git-islands-entry-create :path (format "file-%d" i) :index ?M :worktree ?.)))
+    (cl-letf (((symbol-function 'git-islands-tree-insert-entries)
+               (lambda (&rest _)
+                 (insert "Partial tree")
+                 (throw throw-on-input t))))
+      (git-islands-details-draw-when-ready))
+    (should-not (string-match-p "Partial tree" (buffer-string)))
+    (should (timerp git-islands-details-draw-timer))
+    (timer-event-handler git-islands-details-draw-timer)
+    (should-not git-islands-details-draw-timer)
+    (should (string-match-p "file-100" (buffer-string)))
+    (let ((unread-command-events '(?n)))
+      (git-islands-details-draw-when-ready)
+      (should git-islands-details-draw-timer)
+      (git-islands-details-render nil)
+      (should-not git-islands-details-draw-timer)
+      (should (string-match-p "Select a commit" (buffer-string))))))
+
 (ert-deftest git-islands-log-scroll-preserves-selection ()
   (git-islands-test-with-repo
     (dotimes (i 3)
@@ -738,7 +799,7 @@
           (git-islands-log-after-command))
         (should (equal selected (git-islands-log-selected)))
         ;; Clicking the row already containing the relocated point selects it.
-        (let ((this-command 'mouse-set-point))
+        (let ((this-command (key-binding [down-mouse-1])))
           (git-islands-log-before-command)
           (git-islands-log-after-command))
         (should-not (equal selected (git-islands-log-selected))))
