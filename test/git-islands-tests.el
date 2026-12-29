@@ -937,13 +937,15 @@
 
 (ert-deftest git-islands-diff-wheel-keeps-facing-rows-aligned ()
   (skip-unless (display-graphic-p))
-  (let ((frame (make-frame '((width . 100) (height . 38))))
+  (require 'pixel-scroll)
+  (let ((precision (bound-and-true-p pixel-scroll-precision-mode))
+        (frame (make-frame '((width . 100) (height . 38))))
         (left (generate-new-buffer " *diff scroll left*"))
         (right (generate-new-buffer " *diff scroll right*")))
     (unwind-protect
         (with-selected-frame frame
+          (unless precision (pixel-scroll-precision-mode 1))
           (let* ((a (selected-window))
-                 (pixel-scroll-precision-mode t)
                  (pixel-scroll-precision-interpolate-mice nil)
                  (b (split-window-right))
                  (session (git-islands-diff-session-create
@@ -989,6 +991,7 @@
                          (should (= (- (car ys) previous-y) delta)))
                        (setq previous-y (car ys))
                        (should (> (window-start a) 1)))))))
+      (unless precision (pixel-scroll-precision-mode -1))
       (delete-frame frame)
       (kill-buffer left)
       (kill-buffer right))))
@@ -1002,6 +1005,399 @@
         (let ((hunks (git-islands-diff-texts left (current-buffer))))
           (should (= (length hunks) 2))
           (should (equal (mapcar #'git-islands-hunk-kind hunks) '(modified added))))))))
+
+(ert-deftest git-islands-diff-owner-frame-survives-foreign-kill ()
+  (skip-unless (display-graphic-p))
+  (git-islands-test-with-repo
+    (let ((other (make-frame '((width . 100) (height . 38))))
+          (owner (selected-frame))
+          (a (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (unwind-protect
+          (with-selected-frame other
+            (should-error (git-islands-diff-show root "README" :left-rev "HEAD")
+                          :type 'user-error)
+            (let ((b (git-islands-diff-show root "src/a/b/deep.el" :left-rev "HEAD")))
+              (kill-buffer (git-islands-diff-session-left a))
+              (should (eq other (selected-frame)))
+              (should-not (frame-parameter owner 'git-islands-diff))
+              (should (eq b (frame-parameter other 'git-islands-diff)))
+              (delete-frame other)
+              (should-not (buffer-live-p (git-islands-diff-session-left b)))
+              (should-not (buffer-local-value 'git-islands-diff-mode
+                                              (git-islands-diff-session-right b)))))
+        (when (frame-live-p other) (delete-frame other))
+        (git-islands-diff-quit owner)))))
+
+(ert-deftest git-islands-diff-rejects-clean-filters ()
+  (git-islands-test-with-repo
+    (dolist (attr '("filter=custom" "ident" "working-tree-encoding=UTF-16"))
+      (git-islands-test-write ".gitattributes" (concat "README " attr "\n"))
+      (should-error (git-islands-diff-apply-index root "README"
+                                                (git-islands-diff-index root "README" 'utf-8)
+                                                "replacement")
+                    :type 'user-error))
+    (should (equal (git-islands-string root "show" ":README") "hello\n"))))
+
+(ert-deftest git-islands-diff-unified-retains-prefix-and-marks-eof ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "one\ntwo\nthree")
+    (git-islands-test-git "commit" "-am" "base")
+    (git-islands-test-write "README" "one\nTWO\nthree\n")
+    (let* ((git-islands-diff-viewer 'unified)
+           (session (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (right (git-islands-diff-session-right session))
+           (view (git-islands-diff-session-unified session)))
+      (unwind-protect
+          (with-current-buffer view
+            (should (equal (buffer-string) "one\ntwo\nthree\nTWO\nthree\n"))
+            (should (seq-some (lambda (o) (equal (overlay-get o 'after-string) "  ∅"))
+                              (overlays-in (point-min) (point-max))))
+            (let ((mark (copy-marker 3)))
+              (with-current-buffer right
+                (goto-char (point-max)) (insert "four\n"))
+              (git-islands-diff-refresh session)
+              (should (= (marker-position mark) 3))
+              (should (equal (buffer-string) "one\ntwo\nthree\nTWO\nthree\nfour\n"))
+              (let ((width left-margin-width))
+                (with-current-buffer right
+                  (goto-char (point-max)) (insert (make-string 10 ?\n)))
+                (git-islands-diff-refresh session)
+                (should (= git-islands-diff--unified-digits 1))
+                (should (= width left-margin-width)))
+              (with-current-buffer right
+                (erase-buffer) (insert "one\ntwo\n"))
+              (git-islands-diff-refresh session)
+              (should (equal (buffer-string) "one\ntwo\nthree\n"))
+              (should (= (marker-position mark) 3))))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-quit-restores-current-buffer-despite-hook-errors ()
+  (git-islands-test-with-repo
+    ;; ERT runs the test inside an undisplayed buffer.  Start like a
+    ;; user opening a comparison from the selected editor window.
+    (set-buffer (window-buffer))
+    (let* ((editor (window-buffer))
+           (s (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (right (git-islands-diff-session-right s))
+           (git-islands-diff-mode-hook (list (lambda () (error "Host cleanup failed")))))
+      (git-islands-diff-quit)
+      (should (eq (window-buffer) editor))
+      (should (eq (current-buffer) editor))
+      (should-not (frame-parameter nil 'git-islands-diff))
+      (should-not (buffer-live-p (git-islands-diff-session-left s)))
+      (should-not (buffer-local-value 'git-islands-diff-mode right))
+      (should-not (buffer-local-value 'git-islands-diff-current right)))))
+
+(ert-deftest git-islands-diff-failed-setup-releases-editor ()
+  (git-islands-test-with-repo
+    (let ((file (find-file-noselect "README"))
+          (before (current-window-configuration)))
+      (with-current-buffer file (narrow-to-region 2 4))
+      (let ((git-islands-diff-mode-hook
+             (list (lambda () (when git-islands-diff-mode (error "Mode setup failed"))))))
+        (should-error (git-islands-diff-show root "README" :left-rev "HEAD"))
+        (should (equal "el" (with-current-buffer file (buffer-string)))))
+      (cl-letf (((symbol-function 'git-islands-diff-layout)
+                 (lambda (&rest _) (error "Layout failed"))))
+        (should-error (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (should-not (frame-parameter nil 'git-islands-diff))
+      (should-not (buffer-local-value 'git-islands-diff-current file))
+      (should-not (buffer-local-value 'git-islands-diff-mode file))
+      (should (compare-window-configurations before (current-window-configuration))))))
+
+(ert-deftest git-islands-diff-empty-index-roundtrip ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "")
+    (git-islands-test-git "add" "README")
+    (dolist (text '("data" ""))
+      (git-islands-diff-apply-index root "README" (git-islands-diff-index root "README" 'utf-8)
+                                    text)
+      (should (equal text (git-islands-string root "show" ":README"))))))
+
+(ert-deftest git-islands-diff-rejects-racing-index-write ()
+  (git-islands-test-with-repo
+    (let ((entry (git-islands-diff-index root "README" 'utf-8))
+          (read (symbol-function 'git-islands-diff-bytes))
+          raced)
+      ;; Simulate a second writer *after* the last check but before Git
+      ;; takes its lock.  A textual patch could still match the first line.
+      (cl-letf (((symbol-function 'git-islands-diff-bytes)
+                 (lambda (dir status &rest args)
+                   (when (equal (car args) "apply")
+                     (setq raced t)
+                     (git-islands-test-write "README" "hello\nconcurrent\n")
+                     (git-islands-test-git "add" "README"))
+                   (apply read dir status args))))
+        (should-error (git-islands-diff-apply-index root "README" entry "new\n")
+                      :type 'user-error))
+      (should raced)
+      (should (equal (git-islands-string root "show" ":README") "hello\nconcurrent\n")))))
+
+(ert-deftest git-islands-diff-index-encoding-and-mode ()
+  (git-islands-test-with-repo
+    (dolist (codec '(utf-8-dos chinese-gbk-unix))
+      (let ((old (encode-coding-string "原文\n" codec))
+            (new (encode-coding-string "修改\n第二行" codec)))
+        (git-islands-diff-write-bytes (expand-file-name "README" root) old)
+        (git-islands-test-git "add" "README")
+        (git-islands-test-git "update-index" "--chmod=+x" "README")
+        (git-islands-diff-apply-index root "README" (git-islands-diff-index root "README" codec)
+                                      "修改\n第二行")
+        (let ((changed (git-islands-diff-index root "README" codec)))
+          (should (equal (git-islands-index-entry-bytes changed) new))
+          (should (equal (git-islands-index-entry-mode changed) "100755")))))
+    (should-error (git-islands-diff-decode "A\r\nB\n" 'utf-8) :type 'user-error)
+    (should-error (git-islands-diff-decode "A\0B" 'utf-8) :type 'user-error)))
+
+(ert-deftest git-islands-diff-review-independent-hunks ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "config" "[diff]\ninterHunkContext = 2\n")
+    (setenv "GIT_CONFIG_GLOBAL" (expand-file-name "config"))
+    (git-islands-test-write "README" "a\nb\nc\nd\n")
+    (git-islands-test-git "commit" "-am" "base")
+    (git-islands-test-write "README" "A\nb\nC\nd\n")
+    (let* ((s (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (hunks (git-islands-diff-session-hunks s)))
+      (unwind-protect
+          (with-current-buffer (git-islands-diff-session-right s)
+            (should (equal (mapcar #'git-islands-hunk-left-start hunks) '(1 3)))
+            (git-islands-diff-stage-hunk (car hunks))
+            (should (equal (git-islands-string root "show" ":README") "A\nb\nc\nd\n")))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-colon-index-path ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "2:foo" "stage zero\n")
+    (git-islands-test-git "add" "--" "2:foo")
+    (should (equal (git-islands-diff-blob root "" "2:foo") "stage zero\n"))))
+
+(ert-deftest git-islands-diff-commands-outside-comparison ()
+  (with-temp-buffer
+    (dolist (command '(git-islands-diff-next git-islands-diff-previous-file
+                       git-islands-diff-stage-hunk git-islands-diff-revert-hunk
+                       git-islands-diff-magit git-islands-diff-toggle-viewer))
+      (should-error (funcall command) :type 'user-error))))
+
+(ert-deftest git-islands-diff-review-linked-root ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "new\n")
+    (let ((link (concat (directory-file-name root) "-alias"))
+          (find-file-visit-truename t))
+      (make-symbolic-link root link)
+      (unwind-protect
+          (let ((s (git-islands-diff-show (file-name-as-directory link) "README" :left-rev "HEAD")))
+            (with-current-buffer (git-islands-diff-session-right s)
+              (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+              (should (equal (git-islands-string root "show" ":README") "new\n"))
+              (let ((buffer-file-name (expand-file-name "renamed" root)))
+                (should-error (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+                              :type 'user-error))
+              (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+              (should (equal (buffer-string) "hello\n"))))
+        (git-islands-diff-quit)
+        (delete-file link)))))
+
+(ert-deftest git-islands-diff-review-narrow-window ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (let* ((git-islands-diff-viewer 'unified)
+           (s (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (buffer (git-islands-diff-session-unified s)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (let ((window-min-width (window-total-width)))
+              (should-error (git-islands-diff-toggle-viewer) :type 'user-error))
+            (should (eq (window-buffer) buffer))
+            (should (eq git-islands-diff-viewer 'unified))
+            (should (eq (git-islands-diff-session-unified s) buffer))
+            (git-islands-diff-toggle-viewer)
+            (should (eq git-islands-diff-viewer 'side-by-side)))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-review-first-line-ending ()
+  (git-islands-test-with-repo
+    (dolist (old '("" "one"))
+      (git-islands-test-write "README" old)
+      (git-islands-test-git "add" "README")
+      (let ((entry (git-islands-diff-index root "README" 'undecided-dos)))
+        (git-islands-diff-apply-index root "README" entry "one\ntwo\n")
+        (should (equal (git-islands-diff-bytes root 0 "show" ":README") "one\r\ntwo\r\n"))))))
+
+(ert-deftest git-islands-diff-review-no-index ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (git-islands-test-git "rm" "--cached" "README")
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (unwind-protect
+          (with-current-buffer (git-islands-diff-session-right s)
+            (should-not (git-islands-diff-session-index s))
+            (should-error (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+                          :type 'user-error)
+            (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+            (should (equal (buffer-string) "hello\n")))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-review-display-encoding ()
+  (git-islands-test-with-repo
+    (git-islands-diff-write-bytes (expand-file-name "README") "first\r\nsecond\n")
+    (git-islands-test-git "commit" "-am" "mixed")
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD^" :right-rev "HEAD")))
+      (unwind-protect
+          (should (equal (with-current-buffer (git-islands-diff-session-right s) (buffer-string))
+                         "first\nsecond\n"))
+        (git-islands-diff-quit)))
+    (git-islands-test-write "README" "plain\n")
+    (git-islands-test-git "commit" "-am" "plain")
+    (git-islands-diff-write-bytes (expand-file-name "README") (encode-coding-string "changed\n" 'utf-8-with-signature-unix))
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (unwind-protect
+          (with-current-buffer (git-islands-diff-session-right s)
+            (should (equal (with-current-buffer (git-islands-diff-session-left s) (buffer-string))
+                           "plain\n"))
+            (should-error (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+                          :type 'user-error)
+            (should-error (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+                          :type 'user-error))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-review-adjacent-deletion ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "a\nb\nc\n")
+    (git-islands-test-git "commit" "-am" "base")
+    (git-islands-test-write "README" "a\nB\nc\n")
+    (git-islands-test-git "add" "README")
+    (git-islands-test-write "README" "a\nB\n")
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (unwind-protect
+          (should-not (git-islands-diff-session-staged s))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-partial-index-never-replaces-neighbours ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "one\ntwo\nthree\nfour\n")
+    (git-islands-test-git "commit" "-am" "base")
+    (git-islands-test-write "README" "ONE\ntwo\nthree\nfour\n")
+    (git-islands-test-git "add" "README")
+    (git-islands-test-write "README" "changed\ntwo\nthree\nFOUR\n")
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD")))
+      (with-current-buffer (git-islands-diff-session-right s)
+        (unwind-protect
+            (progn
+              (should-error (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+                            :type 'user-error)
+              (git-islands-diff-stage-hunk (cadr (git-islands-diff-session-hunks s)))
+              (should (equal (git-islands-string root "show" ":README") "ONE\ntwo\nthree\nFOUR\n"))
+              (git-islands-test-git "commit" "--allow-empty" "-m" "move HEAD")
+              (should-error (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+                            :type 'user-error))
+          (git-islands-diff-quit))))))
+
+(ert-deftest git-islands-diff-restores-narrowing-and-side-windows ()
+  (git-islands-test-with-repo
+    (save-window-excursion
+      (git-islands-test-write "README" "first\nsecond\n")
+      (let ((file (find-file-noselect "README"))
+            (side (display-buffer-in-side-window (get-buffer-create " *islands-test-side*")
+                                                '((side . bottom)))))
+        (unwind-protect
+            (progn
+              (with-current-buffer file (narrow-to-region 7 14))
+              (let ((s (git-islands-diff-show root "README" :left-rev "HEAD")))
+                (should (window-live-p side))
+                (should-not (with-current-buffer file (buffer-narrowed-p)))
+                (with-current-buffer file
+                  (narrow-to-region 1 7)
+                  (should-error (git-islands-diff-refresh s) :type 'user-error)
+                  (should-error (git-islands-diff-revert-hunk
+                                 (car (git-islands-diff-session-hunks s))) :type 'user-error))
+                (kill-buffer (git-islands-diff-session-left s))
+                (should-not (frame-parameter nil 'git-islands-diff))
+                (should (equal (with-current-buffer file (buffer-string)) "second\n"))
+                (git-islands-diff-close s)))
+          (git-islands-diff-quit)
+          (kill-buffer " *islands-test-side*"))))))
+
+(ert-deftest git-islands-diff-history-is-never-editable-through-actions ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (git-islands-test-git "commit" "-am" "new")
+    (let ((s (git-islands-diff-show root "README" :left-rev "HEAD^" :right-rev "HEAD")))
+      (with-current-buffer (git-islands-diff-session-right s)
+        (unwind-protect
+            (progn
+              (setq buffer-read-only nil)
+              (insert "unlock")
+              (should-not (git-islands-diff-session-timer s))
+              (should-error (git-islands-diff-revert-hunk (car (git-islands-diff-session-hunks s)))
+                            :type 'user-error)
+              (should-error (git-islands-diff-refresh s) :type 'user-error))
+          (git-islands-diff-quit))))))
+
+(ert-deftest git-islands-diff-map-coexists-with-local-overrides ()
+  (with-temp-buffer
+    (let ((entry (cons 'other-mode (make-sparse-keymap))))
+      (setq-local minor-mode-overriding-map-alist (list entry))
+      (setq buffer-read-only t)
+      (git-islands-diff-mode 1)
+      (should (memq entry minor-mode-overriding-map-alist))
+      (git-islands-diff-mode -1)
+      (should (equal minor-mode-overriding-map-alist (list entry))))))
+
+(ert-deftest git-islands-diff-refresh-does-not-write-layout ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "world\n")
+    (let* ((git-islands-diff-viewer 'unified)
+           (s (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (buf (git-islands-diff-session-unified s))
+           (tick (buffer-chars-modified-tick buf)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'set-window-margins)
+                     (lambda (&rest _) (ert-fail "resized during refresh"))))
+            (git-islands-diff-refresh s)
+            (should (= tick (buffer-chars-modified-tick buf)))
+            (with-current-buffer (git-islands-diff-session-right s)
+              (goto-char (point-max)) (insert "line\n"))
+            (git-islands-diff-refresh s)
+            (should (string-match-p "line" (with-current-buffer buf (buffer-string)))))
+        (with-current-buffer buf (git-islands-diff-quit))))))
+
+(ert-deftest git-islands-diff-refuses-old-actions ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (let* ((s (git-islands-diff-show root "README" :left-rev "HEAD"))
+           (h (car (git-islands-diff-session-hunks s))))
+      (with-current-buffer (git-islands-diff-session-right s)
+        (unwind-protect
+            (progn
+              (goto-char 1) (insert "new\n")
+              (should-error (git-islands-diff-revert-hunk h) :type 'user-error)
+              (should-error (git-islands-diff-stage-hunk h) :type 'user-error)
+              (git-islands-diff-refresh s)
+              (should-error (git-islands-diff-revert-hunk h) :type 'user-error)
+              (should (equal (buffer-string) "new\nchanged\n")))
+          (git-islands-diff-quit))))))
+
+(ert-deftest git-islands-diff-stages-exact-bytes ()
+  (git-islands-test-with-repo
+    (let ((path "src/中文 \"file\".txt"))
+      (git-islands-test-write path "start\n")
+      (git-islands-test-git "add" path)
+      (git-islands-test-git "commit" "-qm" "base")
+      (git-islands-test-write path "start\nadded")
+      (let ((s (git-islands-diff-show root path :left-rev "HEAD")))
+        (with-current-buffer (git-islands-diff-session-right s)
+          (unwind-protect
+              (progn
+                (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+                (should (equal (git-islands-string root "show" (concat ":" path)) "start\nadded"))
+                (git-islands-diff-stage-hunk (car (git-islands-diff-session-hunks s)))
+                (should (equal (git-islands-string root "show" (concat ":" path)) "start\n")))
+            (git-islands-diff-quit)))))))
+
+(ert-deftest git-islands-diff-rejects-missing-revision ()
+  (git-islands-test-with-repo
+    (should-error (git-islands-diff-show root "README" :left-rev "missing") :type 'user-error)
+    (should-not (frame-parameter nil 'git-islands-diff))))
 
 (ert-deftest git-islands-diff-shows-reverts-and-stages ()
   (git-islands-test-with-repo

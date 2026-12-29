@@ -201,6 +201,23 @@ A diff opened from the Commit panel or a commit's details steps to the
 list's next or previous file with `C-c C-f` and `C-c C-b`, or with F7
 pressed again past the last change.
 
+Use `C-c C-k` or graphical Escape to restore the original layout. Read-only
+panes also accept `q`. After switching buffers, `M-x git-islands-diff-quit`
+still closes the current frame's comparison. Close other views of the same
+working file in other frames before opening an editable comparison.
+
+Stage and unstage require a complete hunk matching the index. A changed
+HEAD, overlapping staged edits, custom content filters or lossy encoding
+prevent the operation. Revert edits the working buffer without saving it.
+Your editor's auto-save settings still apply. A trailing `∅` marks a missing
+final newline.
+
+Comparisons can still display revisions with mixed line endings or a
+different encoding. When decoding the base requires a fallback, both
+hunk actions are disabled. If the index entry alone is missing, HEAD
+comparisons still allow revert. A failed split in a narrow window leaves
+the unified view open.
+
 ### Selection and diff colors
 
 Load your theme before these snippets. `custom-set-faces` records user face

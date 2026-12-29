@@ -309,8 +309,11 @@ Apply, which finishes the merge, is the default button."
 (defun git-islands-merge3 (root path)
   "Merge PATH of ROOT, a file in conflict, in three panes."
   (require 'git-islands-diff)
+  (when (frame-parameter nil 'git-islands-diff)
+    (user-error "Close the comparison first"))
   (when-let* ((old (frame-parameter nil 'git-islands-merge)))
     (git-islands-merge-close old))
+  (run-hook-with-args 'git-islands-diff-before-open-hook (selected-frame))
   (let* ((ours (git-islands-diff-blob-buffer "Yours" root path (git-islands-diff-blob root ":2" path)))
          (theirs (git-islands-diff-blob-buffer "Theirs" root path (git-islands-diff-blob root ":3" path)))
          (result (find-file-noselect (expand-file-name path root)))
