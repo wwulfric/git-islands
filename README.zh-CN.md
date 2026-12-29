@@ -192,6 +192,26 @@ Diff 源码缓冲区保留自身的 mode line。
 显示，将禁用暂存和回滚。仅缺少 index 条目时，仍可按 HEAD 回滚。窗口太窄
 无法并排显示时，保留统一视图，可在加宽后重试。
 
+### 可选的行级变更预览
+
+另行安装 diff-hl 和 posframe 后，可在图形界面为本地 Git 文件开启预览。
+
+```elisp
+(require 'git-islands)
+(git-islands-hunk-mode 1)
+(global-diff-hl-mode 1)
+(global-diff-hl-show-hunk-mouse-mode 1)
+```
+
+单击色条后，用 `p` / `n` 导航，`c` 复制原文，`e` 比较同一份快照，`q` 关闭。
+主编辑区达到 94 列时优先并排，按 `C-c C-u` 切换视图。参考层和定位不唯一时
+只供查看。工作层可按 `r` 确认回滚，隐藏已暂存修改且未指定版本时可在预览中
+按 `S` 暂存当前变更。终端和第三方预览沿用原有入口。
+
+其他集成可用 `(git-islands-snapshot-capture (current-buffer) "HEAD")`
+获取默认只读的快照，再传给 `git-islands-diff-show-snapshot`，用 `:line` 或
+`:hunk` 定位。两个可选包位于 `DEPS` 下时，可执行 `make test-hunk` 验证接入。
+
 ### 选中行与 diff 配色
 
 先加载主题，再应用这些片段。`custom-set-faces` 设置用户 face spec，优先于主题中的 face。

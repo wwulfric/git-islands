@@ -218,6 +218,33 @@ hunk actions are disabled. If the index entry alone is missing, HEAD
 comparisons still allow revert. A failed split in a narrow window leaves
 the unified view open.
 
+### Optional change previews
+
+Install diff-hl and posframe separately. To enable previews for local Git
+files in graphical Emacs, load Git Islands and enable the marker bindings.
+
+```elisp
+(require 'git-islands)
+(git-islands-hunk-mode 1)
+(global-diff-hl-mode 1)
+(global-diff-hl-show-hunk-mouse-mode 1)
+```
+
+Click a marker to preview it. Use `p` / `n` to navigate, `c` to copy the
+original text, `e` to compare the same snapshots and `q` to dismiss.
+The viewer prefers two panes at 94 columns or more. Use `C-c C-u` to
+switch views. Reference changes and ambiguous locations are read-only.
+On working changes, `r` asks before reverting a single change in the editor.
+With staged changes hidden and no explicit revision, `S` in the preview
+stages that change against the index. Terminal sessions and custom
+renderers keep their own behavior.
+
+For integrations, capture a file buffer with
+`(git-islands-snapshot-capture (current-buffer) "HEAD")` and pass it to
+`git-islands-diff-show-snapshot` with `:line` or `:hunk`. Snapshots are
+read-only by default. Run `make test-hunk` with both optional packages
+under `DEPS` to test the integration.
+
 ### Selection and diff colors
 
 Load your theme before these snippets. `custom-set-faces` records user face

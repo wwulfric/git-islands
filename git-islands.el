@@ -34,6 +34,9 @@
 
 (require 'git-islands-env)
 
+(autoload 'git-islands-hunk-mode "git-islands-hunk" nil t)
+(autoload 'git-islands-snapshot-capture "git-islands-snapshot")
+(autoload 'git-islands-diff-show-snapshot "git-islands-snapshot")
 (autoload 'git-islands-commit-toggle "git-islands-commit-panel" nil t)
 (autoload 'git-islands-message-focus "git-islands-commit-panel" nil t)
 (autoload 'git-islands-log-toggle "git-islands-log" nil t)

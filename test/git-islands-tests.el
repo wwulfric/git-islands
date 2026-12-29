@@ -41,6 +41,160 @@
       (tool-islands-header-style nil)
       (should (equal before face-remapping-alist)))))
 
+(require 'git-islands-snapshot)
+
+(ert-deftest git-islands-snapshot-narrow-revert-undo ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "old\nmiddle\nlast")
+    (git-islands-test-git "commit" "-am" "baseline")
+    (save-window-excursion
+      (find-file "README")
+      (erase-buffer) (insert "new\nmiddle\nend")
+      (narrow-to-region 5 11)
+      (let* ((source (current-buffer))
+             (snap (git-islands-snapshot-capture source "HEAD" :writable t))
+             (s (git-islands-diff-show-snapshot snap :line 3)))
+        (unwind-protect
+            (progn
+              (should (eq (git-islands-diff-hunk-at) (cadr (git-islands-snapshot-hunks snap))))
+              (should (eq (key-binding "r") #'git-islands-diff-revert-hunk))
+              (should-error (git-islands-diff-stage-hunk) :type 'user-error)
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+                (git-islands-diff-revert-hunk)
+                (should (equal (git-islands-snapshot-text source) "new\nmiddle\nlast"))
+                (should (= (length (git-islands-diff-session-hunks s)) 1))
+                (git-islands-diff-revert-hunk))
+              (should-not (frame-parameter nil 'git-islands-diff))
+              (should (eq source (window-buffer)))
+              (with-current-buffer source
+                (should (buffer-narrowed-p))
+                (widen)
+                (should (equal (buffer-string) "old\nmiddle\nlast"))
+                (undo)
+                (should (equal (buffer-string) "new\nmiddle\nlast")))
+              (should (equal (git-islands-string root "show" ":README") "old\nmiddle\nlast")))
+          (git-islands-diff-quit))))))
+
+(ert-deftest git-islands-snapshot-ambiguous-and-stale ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "new\n")
+    (let* ((file (find-file-noselect "README"))
+           (snap (git-islands-snapshot-capture file "HEAD" :writable t))
+           (h (car (git-islands-snapshot-hunks snap))))
+      (unwind-protect
+          (progn
+            (should-error (git-islands-diff-show-snapshot snap :line 2 :hunk h) :type 'user-error)
+            (git-islands-diff-show-snapshot snap :line 2)
+            (should-not (eq (key-binding "r") #'git-islands-diff-revert-hunk))
+            (should-error (git-islands-diff-revert-hunk h) :type 'user-error)
+            (git-islands-diff-quit)
+            (git-islands-diff-show-snapshot snap :line 1)
+            (cl-letf (((symbol-function 'y-or-n-p)
+                       (lambda (&rest _) (with-current-buffer file (insert "later ")) t)))
+              (should-error (git-islands-diff-revert-hunk h) :type 'user-error))
+            (should (equal (git-islands-snapshot-text file) "later new\n")))
+        (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-snapshot-checks-head-and-index ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (let* ((source (find-file-noselect "README"))
+           (snap (git-islands-snapshot-capture source "HEAD" :writable t))
+           (idx (git-islands-snapshot-capture source "" :writable t)))
+      (git-islands-test-git "add" "README")
+      (should-error (git-islands-snapshot-check idx) :type 'user-error)
+      (git-islands-test-git "commit" "-m" "move")
+      (should-error (git-islands-snapshot-check snap) :type 'user-error))))
+
+(ert-deftest git-islands-snapshot-revert-eof-and-empty-file ()
+  (dolist (pair '(("start\n" "start\nadded\n") ("start\nremoved\n" "start\n")
+                  ("start" "start\n") ("" "text") ("text" "") ("start\n中文" "start\nword")))
+    (git-islands-test-with-repo
+      (git-islands-test-write "README" (car pair))
+      (git-islands-test-git "commit" "-am" "base")
+      (let ((file (find-file-noselect "README")))
+        (with-current-buffer file (erase-buffer) (insert (cadr pair)))
+        (let* ((snap (git-islands-snapshot-capture file "HEAD" :writable t))
+               (hunk (car (git-islands-snapshot-hunks snap))))
+          (unwind-protect
+              (progn
+                (git-islands-diff-show-snapshot snap :hunk hunk)
+                (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+                  (git-islands-diff-revert-hunk))
+                (should-not (frame-parameter nil 'git-islands-diff))
+                (should (equal (git-islands-snapshot-text file) (car pair))))
+            (git-islands-diff-quit)))))))
+
+(ert-deftest git-islands-snapshot-restore-after-foreign-kill ()
+  (git-islands-test-with-repo
+    (save-window-excursion
+      (git-islands-test-write "README" "first\nmiddle\nlast\n")
+      (find-file "README")
+      (goto-char 4)
+      (let* ((file (current-buffer))
+             (other (split-window-right))
+             (snap (git-islands-snapshot-capture file "HEAD" :writable t))
+             (original (window-list))
+             (widths (mapcar #'window-total-width original)))
+        (dotimes (i 20)
+          (let* ((s (git-islands-diff-show-snapshot snap :line 1))
+                 (left (git-islands-diff-session-left s))
+                 (right (git-islands-diff-session-right s))
+                 (view (git-islands-diff-session-unified s)))
+            (unwind-protect
+                (progn
+                  (should-error (git-islands-diff-show-snapshot snap :line 1) :type 'user-error)
+                  (dolist (pane (delq nil (list left right view)))
+                    (with-current-buffer pane
+                      (should buffer-read-only)
+                      (should (eq (key-binding "q") #'git-islands-diff-quit))))
+                  (kill-buffer (if (zerop (% i 2)) left (or view right)))
+                  (should-not (frame-parameter nil 'git-islands-diff))
+                  (should-not (seq-some #'buffer-live-p (list left right view)))
+                  (should (eq file (window-buffer)))
+                  (should (window-live-p other))
+                  (should (equal original (window-list)))
+                  (should (equal widths (mapcar #'window-total-width original)))
+                  (should (= 4 (window-point))))
+              (git-islands-diff-quit))))))))
+
+(ert-deftest git-islands-snapshot-repeated-lines ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "}\n\n\n\n\n\nB\n}\nB\n")
+    (git-islands-test-git "commit" "-am" "base")
+    (git-islands-test-write "README" "}\n\n\nC\n\n\nB\nB\nB\n")
+    (let ((snap (git-islands-snapshot-capture (find-file-noselect "README") "HEAD" :writable t)))
+      (should (git-islands-snapshot-match snap 4))
+      (should-not (git-islands-snapshot-match snap 7))
+      (should (git-islands-snapshot-match snap 8)))))
+
+(ert-deftest git-islands-snapshot-new-and-renamed-files ()
+  (git-islands-test-with-repo
+    (git-islands-test-git "mv" "README" "other name")
+    (git-islands-test-write "added" "new content")
+    (git-islands-test-git "add" "added")
+    (dolist (pair '(("added" "") ("other name" "hello\n")))
+      (let ((snap (git-islands-snapshot-capture (find-file-noselect (car pair)) "HEAD")))
+        (should (equal (git-islands-snapshot-left snap) (cadr pair)))))))
+
+(ert-deftest git-islands-snapshot-rejects-replaced-file-and-edited-pane ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "changed\n")
+    (let* ((file (find-file-noselect "README"))
+           (snap (git-islands-snapshot-capture file "HEAD" :writable t))
+           (h (car (git-islands-snapshot-hunks snap)))
+           (s (git-islands-diff-show-snapshot snap :hunk h)))
+      (unwind-protect
+          (progn
+            (with-current-buffer file
+              (let ((buffer-file-name (expand-file-name "different")))
+                (should-error (git-islands-snapshot-check snap h) :type 'user-error)))
+            (with-current-buffer (git-islands-diff-session-left s)
+              (let ((inhibit-read-only t)) (insert "changed")))
+            (should-error (git-islands-diff-revert-hunk h) :type 'user-error)
+            (should (equal (git-islands-snapshot-text file) "changed\n")))
+        (git-islands-diff-quit)))))
+
 ;;;; Editor integration
 
 (ert-deftest git-islands-mode-lines-default-and-overrides ()

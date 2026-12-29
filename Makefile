@@ -21,3 +21,9 @@ compile:
 
 clean:
 	rm -f *.elc test/*.elc
+
+.PHONY: test-hunk
+test-hunk:
+	$(EMACS) -Q --batch --eval '(setq load-prefer-newer t)' $(LOAD_PATH) \
+	  -L $(DEPS)/diff-hl -L $(DEPS)/posframe -l test/git-islands-hunk-tests.el \
+	  -f ert-run-tests-batch-and-exit
