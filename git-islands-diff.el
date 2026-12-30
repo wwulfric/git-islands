@@ -24,10 +24,10 @@
 
 (require 'cl-lib)
 (require 'subr-x)
-(require 'smerge-mode)
 (require 'text-property-search)
 (require 'git-islands-core)
 (require 'git-islands-diff-source)
+(require 'git-islands-diff-policy)
 (require 'git-islands-faces)
 (require 'git-islands-tree)
 
@@ -63,7 +63,7 @@ remembers the viewer last chosen."
 
 (defface git-islands-diff-modified
   '((((background dark)) :background "#29344A" :extend t)
-    (t :background "#E3ECFC" :extend t))
+    (t :background "#E7EFFA" :extend t))
   "Lines changed between the two sides."
   :group 'git-islands)
 
@@ -81,7 +81,7 @@ remembers the viewer last chosen."
 
 (defface git-islands-diff-word
   '((((background dark)) :background "#3D5A8C")
-    (t :background "#BFD3F7"))
+    (t :background "#C2D8F2"))
   "Words changed within a modified line."
   :group 'git-islands)
 
@@ -185,12 +185,16 @@ LINE is on the left side if FROM-LEFT, else on the right side."
 
 (cl-defstruct (git-islands-snapshot (:constructor git-islands-snapshot-create))
   root path gitdir file source tick coding base rev head target end index
-  left right hunks writable stage origin valid-p left-ranges right-ranges)
+  left right hunks writable stage origin valid-p left-ranges right-ranges source-line-function)
 
 (declare-function git-islands-snapshot-revert-view "git-islands-snapshot" (session hunk))
 (defvar git-islands-diff-snapshot-setup-hook nil
   "Hook for styling private comparison buffers without changing their text.")
 
+
+(cl-defstruct git-islands-range
+  "ORIGINAL belongs to the full snapshot.  LOCAL indexes only the two excerpts."
+  original local left-offset right-offset)
 
 (cl-defstruct (git-islands-diff-session (:constructor git-islands-diff-session-create))
   "A diff shown side by side, or unified."
@@ -198,11 +202,16 @@ LINE is on the left side if FROM-LEFT, else on the right side."
   stage                 ; non-nil when the right side's hunks can be staged
   staged                ; the hunks the index already has
   owns-right            ; non-nil when the right buffer was made for the diff
-  snapshot frame closing head original-file display-only left-tick right-tick unified-tick restriction index
+  snapshot range frame closing head original-file display-only left-tick right-tick unified-tick restriction index
   hunks windows configuration timer
   unified               ; the unified viewer's buffer, while it is shown
   step                  ; function showing the next file's diff, or nil
-  saved-header)         ; (LOCAL . VALUE) of the right buffer's header line
+  (fold-state (make-hash-table :test #'equal)) fold-base-tick expand-all
+  (highlight 'words) (whitespace 'exact)
+  cache                 ; exact inputs -> relative blocks, one generation only
+  refinements           ; hunk -> display blocks for this revision
+  saved-header          ; (LOCAL . VALUE) of the right buffer's header line
+  display-invalid)      ; a failed repaint can leave text ticks unchanged
 
 (defvar git-islands-diff-before-open-hook nil
   "Functions called with the owner frame before a diff or three-way merge.")
@@ -215,9 +224,28 @@ LINE is on the left side if FROM-LEFT, else on the right side."
 
 (defvar-local git-islands-diff-current nil "The diff session this buffer belongs to.")
 
+(defmacro git-islands-diff-with-display-update (session &rest body)
+  "Block actions on SESSION until BODY finishes installing a complete display.
+On a nonlocal exit leave the display invalid.  The text ticks can already
+match even when the overlays and hunk properties are only partly drawn."
+  (declare (indent 1) (debug (form body)))
+  (let ((s (make-symbol "session")))
+    `(let ((,s ,session))
+       (setf (git-islands-diff-session-display-invalid ,s) t)
+       (prog1 (progn ,@body)
+         (setf (git-islands-diff-session-display-invalid ,s) nil)))))
+
+(defun git-islands-diff-check-display (session)
+  "Reject commands on SESSION after an interrupted display update."
+  (when (git-islands-diff-session-display-invalid session)
+    (user-error "Incomplete diff display. Close and reopen the comparison"))
+  session)
+
 (defun git-islands-diff-active ()
   "Return the current buffer's comparison or explain how to invoke a command."
-  (or git-islands-diff-current (user-error "Run this command in a Git Islands comparison")))
+  (git-islands-diff-check-display
+   (or git-islands-diff-current (user-error "Run this command in a Git Islands comparison"))))
+
 (defvar-local git-islands-diff--header-cache nil
   "Last header inputs and rendered toolbar for this diff buffer.")
 
@@ -231,6 +259,7 @@ LINE is on the left side if FROM-LEFT, else on the right side."
     (define-key map (kbd "C-c C-p") #'git-islands-diff-previous)
     (define-key map (kbd "C-c C-r") #'git-islands-diff-revert-hunk)
     (define-key map (kbd "C-c C-s") #'git-islands-diff-stage-hunk)
+    (define-key map (kbd "C-c C-h") #'git-islands-diff-settings)
     (define-key map (kbd "C-c C-u") #'git-islands-diff-toggle-viewer)
     (define-key map (kbd "C-c C-f") #'git-islands-diff-next-file)
     (define-key map (kbd "C-c C-b") #'git-islands-diff-previous-file)
@@ -291,6 +320,7 @@ A diff is one editor tab, as in IntelliJ, not the editor's whole strip."
                       display-line-numbers))
           (setq-local display-line-numbers t))
         (add-hook 'window-scroll-functions #'git-islands-diff-scrolled nil t)
+        (add-hook 'window-size-change-functions #'git-islands-diff-resized nil t)
         (add-hook 'after-change-functions #'git-islands-diff-changed nil t)
         (add-hook 'kill-buffer-hook #'git-islands-diff-killed nil t)
         (tool-islands-header-style t)
@@ -314,6 +344,7 @@ A diff is one editor tab, as in IntelliJ, not the editor's whole strip."
           (kill-local-variable 'display-line-numbers)))
       (setq git-islands-diff--saved-line-numbers nil))
     (remove-hook 'window-scroll-functions #'git-islands-diff-scrolled t)
+    (remove-hook 'window-size-change-functions #'git-islands-diff-resized t)
     (remove-hook 'after-change-functions #'git-islands-diff-changed t)
     (remove-hook 'kill-buffer-hook #'git-islands-diff-killed t)
     (setq git-islands-diff--header-cache nil)
@@ -373,13 +404,21 @@ PATH is relative to ROOT."
 (defvar-local git-islands-diff--fillers nil
   "Filler strings and the source lines they represent in the opposite pane.")
 
+(defvar-local git-islands-diff--source-width nil
+  "Pixel width of the opposite pane when the filler heights were measured.")
+
+(defvar-local git-islands-diff--leading-height 0
+  "Height of the filler before the first buffer character, in pixels.")
+
 (defun git-islands-diff-clear (buffer)
   "Remove the diff's marks from BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (save-restriction
         (widen)
-        (setq git-islands-diff--fillers nil)
+        (setq git-islands-diff--fillers nil
+              git-islands-diff--source-width nil
+              git-islands-diff--leading-height 0)
         (remove-overlays (point-min) (point-max) 'git-islands-diff t)))))
 
 (defun git-islands-diff-mark-eof (end)
@@ -423,13 +462,51 @@ is the blank lines' face, `git-islands-diff-filler' by default."
     (when source-line
       (let ((string (or (overlay-get overlay 'display) (overlay-get overlay 'before-string)
                         (overlay-get overlay 'after-string))))
-        (push (list string count source-line) git-islands-diff--fillers)))
+        (push (list string count source-line (= line 1)) git-islands-diff--fillers)))
     (overlay-put overlay 'git-islands-diff t)))
 
 (defun git-islands-diff-row-height (window from to &optional include-last)
   "Measure FROM to TO including all display rows, independent of WINDOW's scroll."
-  (+ (window-vscroll window t)
+  ;; window-text-pixel-size skips the before-string at its starting
+  ;; position.  Count the leading filler with the first real line.
+  (+ (if (= from (point-min)) git-islands-diff--leading-height 0)
+     (window-vscroll window t)
      (cdr (window-text-pixel-size window from to nil nil nil (not include-last)))))
+
+(defun git-islands-diff-size-run (source first count string)
+  "Fit STRING to COUNT lines starting at FIRST in SOURCE and return their height."
+  (with-current-buffer (window-buffer source)
+    (save-excursion
+      (goto-char (git-islands-diff-line-position first))
+      (let ((total 0))
+        (dotimes (i count)
+          (let* ((index (+ (- (length string) count) i))
+                 (start (point))
+                 (end (progn (forward-line 1) (point)))
+                 (height (max 1 (git-islands-diff-row-height
+                                 source start end (and (eobp) (not (bolp)))))))
+            (put-text-property index (1+ index) 'line-height (list 1 height) string)
+            (cl-incf total height)))
+        total))))
+
+(defun git-islands-diff-fit-fillers (window source)
+  "Set WINDOW's filler heights from the corresponding rows in SOURCE."
+  (with-current-buffer (window-buffer window)
+    (let ((width (window-body-width source t)))
+      (when (and git-islands-diff--fillers (not (eql width git-islands-diff--source-width)))
+        (pcase-dolist (`(,string ,count ,first ,leading) git-islands-diff--fillers)
+          (let ((total (git-islands-diff-size-run source first count string)))
+            (when leading (setq git-islands-diff--leading-height total))))
+        (setq git-islands-diff--source-width width)
+        (force-window-update window)))))
+
+(defun git-islands-diff-resized (window)
+  "Reflow the opposite pane's fillers if WINDOW's wrapping width changed."
+  (when-let* ((session git-islands-diff-current)
+              ((not (frame-parent (window-frame window))))
+              ((display-graphic-p (window-frame window)))
+              (peer (git-islands-diff-peer session window)))
+    (git-islands-diff-fit-fillers peer window)))
 
 (defun git-islands-diff-size-fillers (session)
   "Give each filler row the measured height of its facing source line."
@@ -437,18 +514,7 @@ is the blank lines' face, `git-islands-diff-filler' by default."
     (when-let* (((window-live-p window))
                 ((display-graphic-p (window-frame window)))
                 (peer (git-islands-diff-peer session window)))
-      (dolist (entry (buffer-local-value 'git-islands-diff--fillers (window-buffer window)))
-        (pcase-let ((`(,string ,count ,first) entry))
-          (with-current-buffer (window-buffer peer)
-            (save-excursion
-              (goto-char (git-islands-diff-line-position first))
-              (dotimes (i count)
-                (let ((start (point)) (index (+ (- (length string) count) i)))
-                  (forward-line 1)
-                  (let ((height (git-islands-diff-row-height
-                                 peer start (point) (and (eobp) (not (bolp))))))
-                    (put-text-property index (1+ index) 'line-height
-                                       (list 1 (max 1 height)) string)))))))))))
+      (git-islands-diff-fit-fillers window peer))))
 
 (defun git-islands-diff-filler-face (kind)
   "Return the face of blank lines standing for a hunk of KIND."
@@ -457,33 +523,137 @@ is the blank lines' face, `git-islands-diff-filler' by default."
     ('modified 'git-islands-diff-filler-modified)
     (_ 'git-islands-diff-filler)))
 
-(defun git-islands-diff-whole-lines (start end face extra)
+(defface git-islands-diff-inserted-word
+  '((((background dark)) :background "#365F40")
+    (t :background "#BEE9C4"))
+  "Text inserted within a changed line."
+  :group 'git-islands)
+
+(defface git-islands-diff-removed-word
+  '((((background dark)) :background "#55575C")
+    (t :background "#D5D8DF"))
+  "Text removed within a changed line."
+  :group 'git-islands)
+
+(defun git-islands-diff-inline-mark (base span face)
+  "Mark SPAN relative to BASE using FACE, returning the overlay.
+On the empty side draw a one-pixel bar without inserting buffer text."
+  (let* ((start (+ base (car span)))
+         (end (+ base (cdr span)))
+         (overlay (make-overlay start end)))
+    (overlay-put overlay 'git-islands-inline t)
+    (overlay-put overlay 'priority -5)
+    (if (< start end)
+        (overlay-put overlay 'face (if (eq (char-after start) ?\n)
+                                       `(:inherit ,face :extend t) face))
+      (when (display-graphic-p)
+        (overlay-put overlay 'before-string
+                     (propertize " " 'display '(space :width (1)) 'face face))))
+    overlay))
+
+(defun git-islands-diff-inline-marks (base span face)
+  "Separate changed words and newlines in SPAN relative to BASE.
+Only the newline's FACE should extend past the end of its line."
+  (let ((start (+ base (car span)))
+        (end (+ base (cdr span)))
+        marks)
+    ;; A stale span beyond EOF would make skip-chars-forward stall forever.
+    (when (<= (point-min) start end (point-max))
+      (if (= start end)
+          (list (git-islands-diff-inline-mark base span face))
+        (save-excursion
+          (goto-char start)
+          (while (< (point) end)
+            (let ((from (point)))
+              (if (eq (char-after) ?\n) (forward-char) (skip-chars-forward "^\n" end))
+              (push (git-islands-diff-inline-mark 0 (cons from (point)) face) marks))))
+        (nreverse marks)))))
+
+(defun git-islands-diff-region-text (buffer region)
+  "Return the plain text of REGION in BUFFER, including any narrowed lines."
+  (with-current-buffer buffer
+    (save-restriction
+      (widen)
+      (buffer-substring-no-properties (car region) (cdr region)))))
+
+(defun git-islands-diff-block-inline-p (block)
+  "Whether the two-sided BLOCK benefits from inline marks.
+Keep whitespace edits visible, even when they cover an entire block."
+  (let ((spans (git-islands-diff-block-spans block)))
+    (or (git-islands-diff-block-whitespace-only block)
+        (not (and (length= spans 1)
+                  (equal (caar spans) (git-islands-diff-block-left block))
+                  (equal (cadar spans) (git-islands-diff-block-right block)))))))
+
+(defun git-islands-diff-paint-blocks (buffer region blocks left)
+  "Paint one side of BLOCKS in BUFFER's REGION, the old side if LEFT.
+Only whole-line backgrounds may extend over a synthetic unified EOF newline."
+  (let* ((side (if left 0 1))
+         (bounds (if left #'git-islands-diff-block-left #'git-islands-diff-block-right))
+         (length-side (cdr (funcall bounds (car (last blocks)))))
+         (base (car region))
+         (face (if left 'git-islands-diff-deleted 'git-islands-diff-added)))
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        (dolist (block blocks)
+          (let* ((range (funcall bounds block))
+                 (start (+ base (car range)))
+                 (end (if (= (cdr range) length-side) (cdr region) (+ base (cdr range))))
+                 (lc (git-islands-diff-block-left-lines block))
+                 (rc (git-islands-diff-block-right-lines block))
+                 (extra (if left (- lc rc) (- rc lc))))
+            (cond
+             ((git-islands-diff-block-ignored block))
+             ;; A one-sided block is a run of whole lines.  A bar on the
+             ;; empty side would land in the next block or even the other side.
+             ((or (zerop lc) (zerop rc))
+              (when (> extra 0)
+                (overlay-put (git-islands-diff-mark start end face) 'priority -8)))
+             ((git-islands-diff-block-inline-p block)
+              (let (marks)
+                (dolist (entry (git-islands-diff-block-spans block))
+                  (let ((span (nth side entry)))
+                    ;; Punctuation-only lines can share a two-sided block.
+                    ;; A bar after its last newline belongs to the next row.
+                    (unless (and (= (car span) (cdr span) (cdr range))
+                                 (eq (char-before (+ base (cdr span))) ?\n))
+                      (dolist (o (git-islands-diff-inline-marks base span (nth 2 entry)))
+                        (overlay-put o 'git-islands-diff t)
+                        (push o marks)))))
+                (when (and marks (> extra 0))
+                  (git-islands-diff-whole-lines start end face extra marks)))))))))))
+
+(defun git-islands-diff-refine (left removed right added blocks)
+  "Paint BLOCKS relative to REMOVED in LEFT and ADDED in RIGHT."
+  (git-islands-diff-paint-blocks left removed blocks t)
+  (git-islands-diff-paint-blocks right added blocks nil))
+
+(defun git-islands-diff-whole-lines (start end face extra marks)
   "Color up to EXTRA lines from START to END that changed as a whole with FACE.
-Within a modified hunk, the side with EXTRA lines more than the other
+Only examine MARKS created on this side of this display block.
+Within a modified block, the side with EXTRA lines more than the other
 has lines with no counterpart: one all of whose words changed is new, or
 gone, as a whole, and IntelliJ colors it as added or deleted rather than
 marking every word.  New lines tend to follow the changed ones they
-come with, so lines are taken from the end.  Marks of whitespace alone
-are dropped."
-  (let (lines)
+come with, so lines are taken from the end.  Keep whitespace changes."
+  ;; Group the freshly created marks once.  A buffer-wide overlay scan
+  ;; would also find adjacent zero-width bars in the unified buffer.
+  (let ((by-line (make-hash-table :test #'eql)) lines)
     (save-excursion
+      (dolist (mark marks)
+        (when (< (overlay-start mark) end)
+          (goto-char (overlay-start mark))
+          (push mark (gethash (pos-bol) by-line))))
       (goto-char start)
       (while (< (point) end)
         (push (point) lines)
         (forward-line 1))
-      ;; The last line first.
       (dolist (bol lines)
         (goto-char bol)
-        (let* ((eol (line-end-position))
-               (words (seq-filter (lambda (overlay)
-                                    (eq (overlay-get overlay 'face) 'git-islands-diff-word))
-                                  (overlays-in bol eol))))
-          (dolist (overlay words)
-            (when (string-blank-p (buffer-substring-no-properties
-                                   (overlay-start overlay) (overlay-end overlay)))
-              (delete-overlay overlay)
-              (setq words (delq overlay words))))
-          (when (and words (> extra 0)
+        (let ((eol (line-end-position)) (words (gethash bol by-line)))
+          ;; Empty-side bars follow a promoted line, but never promote it alone.
+          (when (and (> extra 0) (seq-some (lambda (o) (overlay-get o 'face)) words)
                      (save-excursion
                        (catch 'unchanged
                          (while (re-search-forward "[^ \t]" eol t)
@@ -494,14 +664,8 @@ are dropped."
                                                words)
                                (throw 'unchanged nil))))
                          t)))
-            ;; A run of changed words can span lines; keep its other lines.
-            (dolist (overlay words)
-              (when (< (overlay-start overlay) bol)
-                (move-overlay (copy-overlay overlay) (overlay-start overlay) bol))
-              (when (> (overlay-end overlay) (1+ eol))
-                (move-overlay (copy-overlay overlay) (1+ eol) (overlay-end overlay)))
-              (delete-overlay overlay))
-            (overlay-put (git-islands-diff-mark bol (min (point-max) (1+ eol)) face)
+            (mapc #'delete-overlay words)
+            (overlay-put (git-islands-diff-mark bol (min end (1+ eol)) face)
                          'priority -8)
             (setq extra (1- extra))))))))
 
@@ -553,7 +717,7 @@ unstages them when the index already has them."
     (when (git-islands-diff-can-revert session)
       (with-current-buffer (git-islands-diff-session-left session)
         (git-islands-diff-gutter (funcall line t) 'right-margin "diff/arrowRight@14x14"
-                                 "Revert (C-c C-r)"
+                                 "Revert entire hunk (C-c C-r)"
                                  (lambda () (git-islands-diff-revert-hunk hunk)))))
     (when (git-islands-diff-session-index session)
       (let ((staged (memq hunk (git-islands-diff-session-staged session))))
@@ -561,11 +725,129 @@ unstages them when the index already has them."
           (git-islands-diff-gutter (funcall line nil) 'left-margin
                                    (if staged "diff/gutterCheckBoxSelected@14x14"
                                      "diff/gutterCheckBox@14x14")
-                                   (if staged "Unstage (C-c C-s)" "Stage (C-c C-s)")
+                                   (if staged "Unstage entire hunk (C-c C-s)"
+                                     "Stage entire hunk (C-c C-s)")
                                    (lambda () (git-islands-diff-stage-hunk hunk))))))))
 
-(defun git-islands-diff-decorate (session)
-  "Mark SESSION's differences on both sides and align them."
+(defun git-islands-diff-background (region face blocks left)
+  "Paint REGION with FACE, omitting ignored BLOCKS on side LEFT."
+  (if (not (seq-some #'git-islands-diff-block-ignored blocks))
+      (git-islands-diff-mark (car region) (cdr region) face)
+    (let ((start (car region)) last-visible)
+      (dolist (block blocks)
+        (let ((bounds (if left (git-islands-diff-block-left block)
+                        (git-islands-diff-block-right block))))
+          ;; A synthetic EOF separator belongs to the last nonempty block
+          ;; on this side, even when more blocks follow on the other side.
+          (when (< (car bounds) (cdr bounds))
+            (setq last-visible (not (git-islands-diff-block-ignored block)))
+            (unless last-visible
+              (let ((end (+ (car region) (car bounds))))
+                (when (< start end) (git-islands-diff-mark start end face))
+                (setq start (+ (car region) (cdr bounds))))))))
+      (when (and last-visible (< start (cdr region)))
+        (git-islands-diff-mark start (cdr region) face)))))
+
+(defun git-islands-diff-priorities (session target)
+  "Order SESSION's hunks by TARGET, then viewport, then remaining hunks.
+TARGET may be a hunk or a working-copy line supplied before layout."
+  (let* ((windows (git-islands-diff-session-windows session))
+         (win (if (memq (selected-window) windows) (selected-window) (car (last windows))))
+         (buf (and (window-live-p win) (window-buffer win)))
+         (unified (and buf (eq buf (git-islands-diff-session-unified session))))
+         (left (eq buf (git-islands-diff-session-left session)))
+         (line (cond ((integerp target) target)
+                     ((git-islands-hunk-p target) (car (git-islands-diff-side-lines target left)))
+                     (buf (with-current-buffer buf (line-number-at-pos (window-point win) t)))
+                     (t 1)))
+         (top (if buf (with-current-buffer buf (line-number-at-pos (window-start win) t)) line))
+         (bottom (if buf (with-current-buffer buf
+                           (line-number-at-pos (or (window-end win) (window-start win)) t))
+                   (+ line (window-body-height))))
+         (offset 0) first visible rest)
+    (dolist (h (git-islands-diff-session-hunks session))
+      (let* ((range (git-islands-diff-side-lines h left))
+             (start (+ offset (car range))))
+        (when unified (cl-incf offset (git-islands-hunk-left-count h)))
+        (let ((end (+ offset (cdr range))))
+          (cond ((or (eq h target) (and (not (git-islands-hunk-p target)) (<= start line end)))
+                 (push h first))
+                ((and (<= start bottom) (>= end top)) (push h visible))
+                (t (push h rest))))))
+    (nconc (nreverse first) (nreverse visible) (nreverse rest))))
+
+(defun git-islands-diff-compute (session regions target &optional only)
+  "Compare SESSION's paired REGIONS, prioritizing TARGET and reusing exact hits.
+With ONLY, retry just TARGET within this same revision and display policy."
+  (let* ((mode (git-islands-diff-session-highlight session))
+         (policy (git-islands-diff-session-whitespace session))
+         (algorithm (if (eq mode 'split) 'words mode))
+         (left (git-islands-diff-session-left session))
+         (right (git-islands-diff-session-right session))
+         (language (with-current-buffer left
+                     (git-islands-diff-language (git-islands-diff-session-path session))))
+         (hyphen (with-current-buffer left (eq (char-syntax ?-) ?_)))
+         (previous (git-islands-diff-session-cache session))
+         (old-tick (buffer-chars-modified-tick left))
+         (new-tick (buffer-chars-modified-tick right))
+         (cache (make-hash-table :test #'equal))
+         (results (if only (copy-hash-table (git-islands-diff-session-refinements session))
+                    (make-hash-table :test #'eq)))
+         (space 1048576)
+         (git-islands-diff-refine-deadline (+ (float-time) 0.15)))
+    (cl-flet ((remember (key blocks)
+                (let ((size (+ (length (nth 4 key)) (length (nth 5 key)))))
+                  (when (and (< (hash-table-count cache) 512)
+                             (not (gethash key cache)) (>= space size))
+                    (cl-decf space size)
+                    (puthash key blocks cache)))))
+      (unless (and (eq mode 'lines) (eq policy 'exact))
+        (dolist (h (if only (list target) (git-islands-diff-priorities session target)))
+          (when-let* ((pair (gethash h regions))
+                      (old (git-islands-diff-region-text left (car pair)))
+                      (new (git-islands-diff-region-text right (cdr pair)))
+                      (key (list algorithm policy hyphen language old new))
+                      (blocks (or (gethash key cache)
+                                  (and previous (gethash key previous))
+                                  (and (< (float-time) git-islands-diff-refine-deadline)
+                                       (git-islands-diff-compare old new hyphen mode policy language)))))
+            (puthash h blocks results)
+            (remember key blocks))))
+      ;; Reserve room for a manual retry before carrying over other hits.
+      (when (and only previous) (maphash #'remember previous)))
+    (unless (and (not (git-islands-diff-session-closing session))
+                 (buffer-live-p left) (buffer-live-p right)
+                 (= old-tick (buffer-chars-modified-tick left))
+                 (= new-tick (buffer-chars-modified-tick right)))
+      (user-error "Comparison changed during highlighting"))
+    (setf (git-islands-diff-session-cache session) cache
+          (git-islands-diff-session-refinements session) results)))
+
+(defun git-islands-diff-regions (session)
+  "Return the paired buffer ranges eligible for refinement in SESSION."
+  (let ((left (git-islands-diff-session-left session))
+        (right (git-islands-diff-session-right session))
+        (regions (make-hash-table :test #'eq)))
+    (dolist (h (git-islands-diff-session-hunks session))
+      (let ((lc (git-islands-hunk-left-count h)) (rc (git-islands-hunk-right-count h)))
+        (when (and (or (and (> lc 0) (> rc 0))
+                       (eq (git-islands-diff-session-whitespace session) 'ignore-blank))
+                   (< (+ lc rc) 400))
+          (let* ((ls (git-islands-hunk-left-start h)) (rs (git-islands-hunk-right-start h))
+                 (l (if (zerop lc) '(1 . 1)
+                      (with-current-buffer left
+                        (cons (git-islands-diff-line-position ls)
+                              (git-islands-diff-line-position (+ ls lc))))))
+                 (r (if (zerop rc) '(1 . 1)
+                      (with-current-buffer right
+                        (cons (git-islands-diff-line-position rs)
+                              (git-islands-diff-line-position (+ rs rc)))))))
+            (when (< (+ (- (cdr l) (car l)) (- (cdr r) (car r))) git-islands-diff-refine-limit)
+              (puthash h (cons l r) regions))))))
+    regions))
+
+(defun git-islands-diff-decorate (session regions)
+  "Mark SESSION's differences on both sides and align the paired REGIONS."
   (let ((left (git-islands-diff-session-left session))
         (right (git-islands-diff-session-right session)))
     (git-islands-diff-clear left)
@@ -577,46 +859,25 @@ unstages them when the index already has them."
              (filler (git-islands-diff-filler-face kind))
              (ls (git-islands-hunk-left-start hunk)) (lc (git-islands-hunk-left-count hunk))
              (rs (git-islands-hunk-right-start hunk)) (rc (git-islands-hunk-right-count hunk))
-             left-region right-region)
+             (blocks (gethash hunk (git-islands-diff-session-refinements session)))
+             (pair (gethash hunk regions)))
         (with-current-buffer left
-          (save-restriction
-            (widen)
-            (when (> lc 0)
-              (setq left-region (cons (git-islands-diff-line-position ls)
-                                      (git-islands-diff-line-position (+ ls lc))))
-              (git-islands-diff-mark (car left-region) (cdr left-region) face))
-            (when (> rc lc)
-              (git-islands-diff-fill (if (> lc 0) (+ ls lc) (1+ ls)) (- rc lc)
-                                     (and (> lc 0) face) filler (+ rs lc)))))
+          (when (> lc 0)
+            (git-islands-diff-background
+             (or (car pair) (cons (git-islands-diff-line-position ls)
+                                  (git-islands-diff-line-position (+ ls lc)))) face blocks t))
+          (when (> rc lc)
+            (git-islands-diff-fill (if (> lc 0) (+ ls lc) (1+ ls)) (- rc lc)
+                                   (and (> lc 0) face) filler (+ rs lc))))
         (with-current-buffer right
-          (save-restriction
-            (widen)
-            (when (> rc 0)
-              (setq right-region (cons (git-islands-diff-line-position rs)
-                                       (git-islands-diff-line-position (+ rs rc))))
-              (git-islands-diff-mark (car right-region) (cdr right-region) face))
-            (when (> lc rc)
-              (git-islands-diff-fill (if (> rc 0) (+ rs rc) (1+ rs)) (- lc rc)
-                                     (and (> rc 0) face) filler (+ ls rc)))))
-        ;; Mark the changed words of a modified hunk that is not too long.
-        (when (and (eq kind 'modified) (< (+ lc rc) 400))
-          (ignore-errors
-            (smerge-refine-regions
-             (with-current-buffer left (copy-marker (car left-region)))
-             (with-current-buffer left (copy-marker (cdr left-region)))
-             (with-current-buffer right (copy-marker (car right-region)))
-             (with-current-buffer right (copy-marker (cdr right-region)))
-             '((face . git-islands-diff-word) (git-islands-diff . t) (priority . -5))))
-          (with-current-buffer left
-            (save-restriction
-              (widen)
-              (git-islands-diff-whole-lines (car left-region) (cdr left-region)
-                                            'git-islands-diff-deleted (- lc rc))))
-          (with-current-buffer right
-            (save-restriction
-              (widen)
-              (git-islands-diff-whole-lines (car right-region) (cdr right-region)
-                                            'git-islands-diff-added (- rc lc)))))
+          (when (> rc 0)
+            (git-islands-diff-background
+             (or (cdr pair) (cons (git-islands-diff-line-position rs)
+                                  (git-islands-diff-line-position (+ rs rc)))) face blocks nil))
+          (when (> lc rc)
+            (git-islands-diff-fill (if (> rc 0) (+ rs rc) (1+ rs)) (- lc rc)
+                                   (and (> rc 0) face) filler (+ ls rc))))
+        (when blocks (git-islands-diff-refine left (car pair) right (cdr pair) blocks))
         (git-islands-diff-actions session hunk)))))
 
 (defun git-islands-diff-preserve-spacing (buffer)
@@ -640,6 +901,7 @@ highlighted lines shorter than surrounding code in personal configurations."
                (not (git-islands-diff-session-closing session))
                (or (not hunk) (memq hunk (git-islands-diff-session-hunks session))))
     (user-error "This comparison is no longer current"))
+  (git-islands-diff-check-display session)
   (let ((left (git-islands-diff-session-left session))
         (right (git-islands-diff-session-right session))
         (unified (git-islands-diff-session-unified session)))
@@ -682,9 +944,33 @@ highlighted lines shorter than surrounding code in personal configurations."
                              (git-islands-diff-session-unified-tick session)))))
       (user-error "Comparison changed, refresh or reopen it"))))
 
-(defun git-islands-diff-refresh (session)
-  "Recompute SESSION only when its inputs changed."
+(defun git-islands-diff-paint (session regions)
+  "Paint SESSION's existing refinements in REGIONS without comparing again."
+  (let ((left (git-islands-diff-session-left session))
+        (right (git-islands-diff-session-right session)))
+    (git-islands-diff-decorate session regions)
+    (dolist (buffer (list left right))
+      (with-current-buffer buffer
+        (when (and (> (point-max) (point-min)) (not (eq (char-before (point-max)) ?\n)))
+          (git-islands-diff-mark-eof (point-max))))
+      (git-islands-diff-preserve-spacing buffer))
+    (git-islands-diff-size-fillers session)
+    (when (buffer-live-p (git-islands-diff-session-unified session))
+      (git-islands-diff-unified-render session))
+    (force-mode-line-update t)))
+
+(defun git-islands-diff-redraw (session &optional target only)
+  "Repaint SESSION from current Git ranges, optionally refining ONLY TARGET."
+  (let ((regions (git-islands-diff-regions session)))
+    (git-islands-diff-compute session regions target only)
+    (git-islands-diff-paint session regions)))
+
+(defun git-islands-diff-refresh (session &optional target)
+  "Recompute SESSION only when its inputs changed, prioritizing TARGET."
   (unless (git-islands-diff-session-closing session)
+    (when-let* ((timer (git-islands-diff-session-timer session)))
+      (cancel-timer timer)
+      (setf (git-islands-diff-session-timer session) nil))
     (let* ((left (git-islands-diff-session-left session))
            (right (git-islands-diff-session-right session))
            (tick (buffer-chars-modified-tick right))
@@ -698,38 +984,48 @@ highlighted lines shorter than surrounding code in personal configurations."
                                                 (buffer-local-value 'buffer-file-coding-system right))
                       (user-error (unless (equal stage "HEAD")
                                     (signal (car err) (cdr err))))))))
-      (when-let* ((timer (git-islands-diff-session-timer session)))
-        (cancel-timer timer)
-        (setf (git-islands-diff-session-timer session) nil))
       (when (git-islands-diff-session-left-tick session)
         (git-islands-diff-validate session))
       (unless (and (eql tick (git-islands-diff-session-right-tick session))
                    (equal index (git-islands-diff-session-index session)))
-        (when (equal (git-islands-diff-session-stage session) "")
-          (with-current-buffer left
-            (let ((inhibit-read-only t))
-              (erase-buffer)
-              (insert (git-islands-index-entry-text index))
-              (set-buffer-modified-p nil))))
-        (setf (git-islands-diff-session-hunks session)
-              (if-let* ((snapshot (git-islands-diff-session-snapshot session)))
-                  (git-islands-snapshot-hunks snapshot)
-                (git-islands-diff-texts left right))
-              (git-islands-diff-session-index session) index
-              (git-islands-diff-session-staged session) (git-islands-diff-staged session)
-              (git-islands-diff-session-left-tick session) (buffer-chars-modified-tick left)
-              (git-islands-diff-session-right-tick session) tick)
-        (git-islands-diff-decorate session)
-        (dolist (buffer (list left right))
-          (with-current-buffer buffer
-            (when (and (> (point-max) (point-min)) (not (eq (char-before (point-max)) ?\n)))
-              (git-islands-diff-mark-eof (point-max)))))
-        (git-islands-diff-preserve-spacing left)
-        (git-islands-diff-preserve-spacing right)
-        (git-islands-diff-size-fillers session)
-        (when (buffer-live-p (git-islands-diff-session-unified session))
-          (git-islands-diff-unified-render session))
-        (force-mode-line-update t)))))
+        ;; Git subprocesses may run process filters.  Keep new ranges private
+        ;; until both the comparison and the staging check are still current.
+        (let* ((trial (copy-git-islands-diff-session session))
+               (left-tick (buffer-chars-modified-tick left))
+               (replacement (and (equal stage "")
+                                 (not (equal index (git-islands-diff-session-index session)))
+                                 (git-islands-index-entry-text index)))
+               (hunks (if-let* ((snapshot (git-islands-diff-session-snapshot session)))
+                          (if-let* ((range (git-islands-diff-session-range session)))
+                              (list (git-islands-range-local range))
+                            (git-islands-snapshot-hunks snapshot))
+                        (if replacement
+                            (with-temp-buffer
+                              (insert replacement)
+                              (git-islands-diff-texts (current-buffer) right))
+                          (git-islands-diff-texts left right)))))
+          (setf (git-islands-diff-session-index trial) index
+                (git-islands-diff-session-hunks trial) hunks)
+          (let ((staged (git-islands-diff-staged trial)))
+            (unless (and (not (git-islands-diff-session-closing session))
+                         (buffer-live-p left) (buffer-live-p right)
+                         (= left-tick (buffer-chars-modified-tick left))
+                         (= tick (buffer-chars-modified-tick right)))
+              (user-error "Comparison changed during refresh"))
+            (git-islands-diff-with-display-update session
+              (when replacement
+                (with-current-buffer left
+                  (let ((inhibit-read-only t))
+                    (erase-buffer)
+                    (insert replacement)
+                    (set-buffer-modified-p nil)
+                    (setq left-tick (buffer-chars-modified-tick)))))
+              (setf (git-islands-diff-session-hunks session) hunks
+                    (git-islands-diff-session-index session) index
+                    (git-islands-diff-session-staged session) staged
+                    (git-islands-diff-session-left-tick session) left-tick
+                    (git-islands-diff-session-right-tick session) tick)
+              (git-islands-diff-redraw session target))))))))
 
 (defun git-islands-diff-hunk-key (hunk staged)
   "Identify HUNK by its shape and its shared HEAD or worktree coordinate."
@@ -763,11 +1059,18 @@ The unified viewer's own rendering is no edit."
               ((eq (current-buffer) (git-islands-diff-session-right session))))
     (when (timerp (git-islands-diff-session-timer session))
       (cancel-timer (git-islands-diff-session-timer session)))
-    (setf (git-islands-diff-session-timer session)
-          (run-with-idle-timer
-           0.4 nil (lambda ()
-                     (condition-case err (git-islands-diff-refresh session)
-                       (user-error (message "Diff: %s" (error-message-string err)))))))))
+    (let ((right (current-buffer)) (tick (buffer-chars-modified-tick)) timer)
+      (setq timer
+            (run-with-idle-timer
+             0.4 nil
+             (lambda ()
+               (when (and (eq timer (git-islands-diff-session-timer session))
+                          (not (git-islands-diff-session-closing session))
+                          (buffer-live-p right) (= tick (buffer-chars-modified-tick right)))
+                 (setf (git-islands-diff-session-timer session) nil)
+                 (condition-case err (git-islands-diff-refresh session)
+                   (user-error (message "Diff: %s" (error-message-string err))))))))
+      (setf (git-islands-diff-session-timer session) timer))))
 
 ;;;; Scrolling together
 
@@ -845,19 +1148,56 @@ DIRECTION is 1 toward the end or -1 toward the start.  Use SCROLL elsewhere."
         ;; clamping at buffer limits, so the follower's history is irrelevant.
         (git-islands-diff-place-view start offset)
         (set-window-parameter nil 'git-islands-diff-synced-start (window-start))
-        (git-islands-diff-project-view session (window-start) peer)))))
+        (git-islands-diff-project-view session (window-start) peer t)))))
 
-(defun git-islands-diff-project-view (session start peer)
-  "Project START and the driver's pixel offset onto PEER in SESSION."
-  (let* ((line (line-number-at-pos start t))
+(defun git-islands-diff-visual-anchor (start offset)
+  "Find the logical row about a third of a viewport below START plus OFFSET.
+Measure the new view directly.  Wheel events can precede redisplay, so
+positions from the last screen image would lag one event behind."
+  (let* ((depth (/ (window-body-height nil t) 3))
+         (distance (- (+ offset depth) (if (= start (point-min)) git-islands-diff--leading-height 0)))
+         (pos (and (> distance 0)
+                   (nth 2 (window-text-pixel-size nil (cons start distance) nil nil 1)))))
+    (if (and pos (> pos start) (< pos (point-max)))
+        (save-excursion (goto-char pos) (max start (pos-bol)))
+      start)))
+
+(defun git-islands-diff-anchor-height (position)
+  "Return the height of one logical row at POSITION, excluding filler runs.
+A replacement display on the newline already aligns the unpaired rows."
+  (save-excursion
+    (goto-char position)
+    (let ((end (pos-eol)))
+      (unless (or (eobp) (get-char-property end 'display)
+                  (and (= position (point-min)) (> git-islands-diff--leading-height 0)))
+        (git-islands-diff-row-height nil position (min (point-max) (1+ end)) (= end (point-max)))))))
+
+(defun git-islands-diff-project-view (session start peer &optional wheel)
+  "Project START and the driver's pixel offset onto PEER in SESSION.
+For a WHEEL step, align a visible row inside the viewport, compensating
+for wraps and different line heights above it.  Explicit navigation
+keeps its original top anchor."
+  (let* ((offset (window-vscroll nil t))
+         (pivot (if wheel (git-islands-diff-visual-anchor start offset) start))
+         (line (line-number-at-pos pivot t))
          (anchors (git-islands-diff-scroll-anchors session line (git-islands-diff-left-p)))
-         (offset (window-vscroll nil t)))
-    (unless (= line (car anchors))
-      (cl-incf offset (git-islands-diff-row-height
-                       nil (git-islands-diff-line-position (car anchors)) start)))
-    (with-selected-window peer
-      (git-islands-diff-place-view (git-islands-diff-line-position (cdr anchors)) offset)
-      (set-window-parameter nil 'git-islands-diff-synced-start (window-start)))))
+         (from (if (= line (car anchors)) pivot
+                 (git-islands-diff-line-position (car anchors)))))
+    (cond ((< from start) (cl-incf offset (git-islands-diff-row-height nil from start)))
+          ((> from start) (cl-decf offset (git-islands-diff-row-height nil start from))))
+    ;; When one row wraps and the facing row does not, preserving an
+    ;; absolute pixel offset would jump backwards at the next boundary.
+    ;; Map progress through that row proportionally instead.
+    (let* ((depth (/ (window-body-height nil t) 3))
+           (height (and wheel (= pivot from) (git-islands-diff-anchor-height from))))
+      (with-selected-window peer
+        (let ((other (git-islands-diff-line-position (cdr anchors))))
+          (when-let* ((height) ((> height 0)) ((<= 0 (+ offset depth) height))
+                      (peer-height (git-islands-diff-anchor-height other))
+                      ((/= height peer-height)))
+            (setq offset (- (round (* (+ offset depth) peer-height) height) depth)))
+          (git-islands-diff-place-view other offset)
+          (set-window-parameter nil 'git-islands-diff-synced-start (window-start)))))))
 
 (defun git-islands-diff-pixel-scroll (scroll delta)
   "Scroll a paired diff toward the beginning by DELTA pixels."
@@ -931,12 +1271,109 @@ SESSION defaults to the current buffer's."
   "Line number columns allocated when this viewer was first shown.")
 
 (defun git-islands-diff-starts ()
-  "Return the first lines of the hunks in the current buffer, in order."
-  (if (eq (current-buffer) (git-islands-diff-session-unified (git-islands-diff-active)))
-      git-islands-diff--unified-starts
-    (let ((left (git-islands-diff-left-p)))
-      (mapcar (lambda (hunk) (car (git-islands-diff-side-lines hunk left)))
-              (git-islands-diff-session-hunks git-islands-diff-current)))))
+  "Return navigation stops for this pane, always owned by the original hunk."
+  (let* ((session (git-islands-diff-active))
+         (unified (eq (current-buffer) (git-islands-diff-session-unified session)))
+         (left (git-islands-diff-left-p))
+         (split (eq (git-islands-diff-session-highlight session) 'split))
+         (starts (and unified git-islands-diff--unified-starts))
+         stops)
+    (dolist (h (git-islands-diff-session-hunks session))
+      (let* ((start (if unified (pop starts) (car (git-islands-diff-side-lines h left))))
+             (blocks (gethash h (git-islands-diff-session-refinements session)))
+             (old start) (new (if unified (+ start (git-islands-hunk-left-count h)) start)))
+        (cond
+         ((and blocks (seq-every-p #'git-islands-diff-block-ignored blocks)))
+         ((not blocks)
+          (push start stops))
+         (t
+          (let (local)
+            (dolist (block blocks)
+              (let ((lc (git-islands-diff-block-left-lines block))
+                    (rc (git-islands-diff-block-right-lines block)))
+                (unless (git-islands-diff-block-ignored block)
+                  (cond ((and (or unified left) (> lc 0)) (push old local))
+                        ((and (not left) (> rc 0)) (push new local))))
+                (cl-incf old lc)
+                (cl-incf new rc)))
+            (cond ((not local) (push start stops))
+                  (split (setq stops (nconc local stops)))
+                  (t (push (apply #'min local) stops))))))))
+    (if unified (sort stops #'<) (nreverse stops))))
+
+(defconst git-islands-diff-settings-options
+  '(("Highlight · Words" . words) ("Highlight · Split changes" . split)
+    ("Highlight · Characters" . characters) ("Highlight · Lines" . lines)
+    ("Whitespace · Show all" . exact) ("Whitespace · Ignore leading and trailing" . trim)
+    ("Whitespace · Ignore spaces and tabs" . ignore)
+    ("Whitespace · Ignore spaces, tabs and blank lines" . ignore-blank)
+    ("Refine current change" . refine)))
+
+(defun git-islands-diff-validate-display (session)
+  "Check SESSION's display coordinates, including the writable side."
+  (git-islands-diff-validate session)
+  (unless (eql (git-islands-diff-session-right-tick session)
+               (buffer-chars-modified-tick (git-islands-diff-session-right session)))
+    (user-error "Comparison changed, refresh or reopen it")))
+
+(defun git-islands-diff-current-display ()
+  "Return a validated session whose ranges still match the displayed text.
+An edit can be waiting for the idle timer.  If a previous refresh failed,
+the timer may already be gone, so check the working buffer as well."
+  (let ((session (git-islands-diff-active)))
+    (when (git-islands-diff-session-timer session) (git-islands-diff-refresh session))
+    (git-islands-diff-validate-display session)
+    session))
+
+(defun git-islands-diff-settings (option)
+  "Apply display OPTION to this session.  Keep the original Git actions."
+  (interactive
+   (let* ((s (git-islands-diff-active))
+          (prompt (format "Diff (%s, %s): " (git-islands-diff-session-highlight s)
+                          (git-islands-diff-session-whitespace s))))
+     (list (cdr (assoc (completing-read prompt git-islands-diff-settings-options nil t)
+                       git-islands-diff-settings-options)))))
+  (let* ((session (git-islands-diff-current-display))
+         (target (git-islands-diff-hunk-at session))
+         (highlight (git-islands-diff-session-highlight session))
+         (whitespace (git-islands-diff-session-whitespace session))
+         (cache (git-islands-diff-session-cache session))
+         (blocks (git-islands-diff-session-refinements session))
+         done)
+    (unwind-protect
+        (progn
+          (pcase option
+            ((or 'words 'split 'characters 'lines)
+             (setf (git-islands-diff-session-highlight session) option))
+            ((or 'exact 'trim 'ignore 'ignore-blank)
+             (setf (git-islands-diff-session-whitespace session) option))
+            ('refine
+             (unless target (user-error "No difference at point"))
+             (when (eq highlight 'lines)
+               (user-error "Select an inline highlight mode first")))
+            (_ (user-error "Unknown display option")))
+          (git-islands-diff-redraw session target (eq option 'refine))
+          (setq done t))
+      (unless done
+        (setf (git-islands-diff-session-highlight session) highlight
+              (git-islands-diff-session-whitespace session) whitespace
+              (git-islands-diff-session-cache session) cache)
+        ;; Only a completed comparison could have started replacing overlays.
+        ;; Restore them from the old blocks without masking the original exit.
+        (unless (eq blocks (git-islands-diff-session-refinements session))
+          (setf (git-islands-diff-session-refinements session) blocks)
+          (condition-case err
+              (progn
+                (git-islands-diff-validate-display session)
+                (git-islands-diff-with-display-update session
+                  (git-islands-diff-paint session (git-islands-diff-regions session))))
+            ((error quit)
+             (setf (git-islands-diff-session-display-invalid session) t)
+             (message "Cannot restore diff display (%s). Close and reopen the comparison"
+                      (error-message-string err)))))))
+    (when (and (eq option 'refine)
+               (not (gethash target (git-islands-diff-session-refinements session))))
+      (message "Keeping line colors for this change"))))
 
 (defvar git-islands-diff--step-offered nil
   "The command that last offered to go on to another file.")
@@ -1132,6 +1569,104 @@ Use the shared side for coordinates, and check the other side by text."
 
 (define-obsolete-function-alias 'git-islands-diff-unified #'git-islands-diff-magit "0.1.0")
 
+;;;; Unchanged context in the private unified buffer
+
+(defcustom git-islands-diff-context-lines 3
+  "Lines to retain at each edge of long unchanged runs in unified diffs.
+Nil disables folding.  Range previews and editable panes always stay open."
+  :type '(choice (const :tag "Show all" nil) (integer :tag "Context lines"))
+  :group 'git-islands)
+
+(defvar-local git-islands-diff--folds nil
+  "Overlays for foldable runs of unchanged text in this unified viewer.")
+
+(defun git-islands-diff-fold-display (fold open)
+  "Show FOLD's source when OPEN, or one clickable summary otherwise."
+  (overlay-put fold 'invisible (unless open 'git-islands-context))
+  (overlay-put fold 'before-string (unless open (overlay-get fold 'git-islands-summary))))
+
+(defun git-islands-diff-open-fold (fold)
+  "Expose FOLD for search or a direct jump, remembering it in this session."
+  (when-let* ((buffer (overlay-buffer fold)))
+    (with-current-buffer buffer
+      (puthash (overlay-get fold 'git-islands-context) t
+               (git-islands-diff-session-fold-state git-islands-diff-current))
+      (git-islands-diff-fold-display fold t))))
+
+(defun git-islands-diff-toggle-fold ()
+  "Toggle the unchanged section containing point."
+  (interactive)
+  (git-islands-diff-active)
+  (let ((fold (seq-find (lambda (o) (<= (overlay-start o) (point) (overlay-end o)))
+                        git-islands-diff--folds)))
+    (unless fold (user-error "No foldable context here"))
+    (if (overlay-get fold 'invisible)
+        (git-islands-diff-open-fold fold)
+      (puthash (overlay-get fold 'git-islands-context) nil
+               (git-islands-diff-session-fold-state git-islands-diff-current))
+      (goto-char (overlay-start fold))
+      (git-islands-diff-fold-display fold nil))))
+
+(defun git-islands-diff-set-folds (open)
+  "Open every unchanged run if OPEN, otherwise collapse all runs."
+  (let ((session (git-islands-diff-active)))
+    (unless git-islands-diff--folds (user-error "No foldable context here"))
+    (setf (git-islands-diff-session-expand-all session) open)
+    (clrhash (git-islands-diff-session-fold-state session))
+    (dolist (o git-islands-diff--folds)
+      (when (and (not open) (<= (overlay-start o) (point) (overlay-end o)))
+        (goto-char (overlay-start o)))
+      (git-islands-diff-fold-display o open))))
+
+(defun git-islands-diff-expand-all ()
+  "Show all unchanged lines in this unified comparison."
+  (interactive)
+  (git-islands-diff-set-folds t))
+
+(defun git-islands-diff-collapse-all ()
+  "Collapse all long unchanged sections in this unified comparison."
+  (interactive)
+  (git-islands-diff-set-folds nil))
+
+(defun git-islands-diff-fold-region (session from end line count)
+  "Fold unchanged text FROM to END, starting at base LINE for COUNT rows.
+Key local overrides by immutable base coordinates, independent of inserted
+lines on the working side.  Keep the last newline outside the overlay."
+  (let ((keep git-islands-diff-context-lines))
+    (when (and keep (>= keep 0) (>= (- count (* 2 keep)) 5)
+               (git-islands-diff-session-hunks session)
+               (not (git-islands-diff-session-range session)))
+      (save-excursion
+        (goto-char from)
+        (forward-line keep)
+        (let* ((start (point))
+               (stop (progn (goto-char end) (forward-line (- keep)) (1- (point))))
+               (key (cons line count))
+               (o (make-overlay start stop))
+               (map (make-sparse-keymap))
+               (text (concat "  " (expui-icons-icon "general/chevronRight"
+                                                    :face 'tool-islands-neutral-icon)
+                             (format "  %d unchanged lines  " (- count (* 2 keep))))))
+          (define-key map [mouse-1]
+                      (lambda (event)
+                        (interactive "e")
+                        (when (overlay-buffer o)
+                          (select-window (posn-window (event-start event)))
+                          (git-islands-diff-open-fold o)
+                          (goto-char (overlay-start o)))))
+          (overlay-put o 'git-islands-diff t)
+          (overlay-put o 'git-islands-context key)
+          (overlay-put o 'isearch-open-invisible #'git-islands-diff-open-fold)
+          (overlay-put o 'isearch-open-invisible-temporary
+                       (lambda (fold hide) (git-islands-diff-fold-display fold (not hide))))
+          (overlay-put o 'git-islands-summary
+                       (propertize text 'face 'tool-islands-dim 'mouse-face 'highlight
+                                   'keymap map 'pointer 'hand 'help-echo "Expand unchanged lines (TAB)"))
+          (push o git-islands-diff--folds)
+          (git-islands-diff-fold-display
+           o (gethash key (git-islands-diff-session-fold-state session)
+                      (git-islands-diff-session-expand-all session))))))))
+
 ;;;; Unified viewer
 
 (defun git-islands-diff-update-text (source)
@@ -1181,8 +1716,11 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
   (let* ((buffer (git-islands-diff-session-unified session))
          (left (git-islands-diff-session-left session))
          (right (git-islands-diff-session-right session))
-         (total (max (with-current-buffer left (line-number-at-pos (point-max) t))
-                     (with-current-buffer right (line-number-at-pos (point-max) t))))
+         (range (git-islands-diff-session-range session))
+         (lo (if range (git-islands-range-left-offset range) 0))
+         (ro (if range (git-islands-range-right-offset range) 0))
+         (total (max (+ lo (with-current-buffer left (line-number-at-pos (point-max) t)))
+                     (+ ro (with-current-buffer right (line-number-at-pos (point-max) t)))))
          (digits (or (buffer-local-value 'git-islands-diff--unified-digits buffer)
                      (length (number-to-string total))))
          (number-format (format "%%%ds" digits))
@@ -1197,6 +1735,12 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (git-islands-diff-clear buffer)
+        (setq git-islands-diff--folds nil)
+        (unless (eql (git-islands-diff-session-fold-base-tick session)
+                     (git-islands-diff-session-left-tick session))
+          (clrhash (git-islands-diff-session-fold-state session))
+          (setf (git-islands-diff-session-fold-base-tick session)
+                (git-islands-diff-session-left-tick session)))
         (git-islands-diff-unified-text session)
         (save-excursion
           (goto-char (point-min))
@@ -1217,6 +1761,8 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
                              (git-islands-diff-mark-eof (point))
                              (forward-char 1))
                            (let ((end (point)))
+                             (unless hunk
+                               (git-islands-diff-fold-region session from end old (count-lines from end)))
                              (goto-char from)
                              (while (< (point) end)
                                (let ((overlay (make-overlay (point) (point))))
@@ -1224,8 +1770,8 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
                                               (propertize " " 'display
                                                           `((margin left-margin)
                                                             ,(propertize
-                                                              (concat " " (number (and old-step old)) " "
-                                                                      (number (and new-step new)) " ")
+                                                              (concat " " (number (and old-step (+ lo old))) " "
+                                                                      (number (and new-step (+ ro new))) " ")
                                                               'face 'line-number))))
                                  (overlay-put overlay 'git-islands-diff t))
                                (when old-step (setq old (1+ old)))
@@ -1233,7 +1779,11 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
                                (forward-line 1))
                              (goto-char end))
                            (when (> (point) from)
-                             (when face (git-islands-diff-mark from (point) face))
+                             (when face
+                               (git-islands-diff-background
+                                (cons from (point)) face
+                                (gethash hunk (git-islands-diff-session-refinements session))
+                                old-step))
                              (when hunk
                                (put-text-property from (point) 'git-islands-diff-hunk hunk)))
                            (cons from (point)))))
@@ -1251,21 +1801,14 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
                                               (if (eq kind 'added) 'git-islands-diff-added
                                                 'git-islands-diff-modified)
                                               hunk)))
-                    (when (and (eq kind 'modified) (< (+ lc rc) 400))
-                      (ignore-errors
-                        (smerge-refine-regions (copy-marker (car removed)) (copy-marker (cdr removed))
-                                               (copy-marker (car added)) (copy-marker (cdr added))
-                                               '((face . git-islands-diff-word) (git-islands-diff . t)
-                                                 (priority . -5))))
-                      (git-islands-diff-whole-lines (car removed) (cdr removed)
-                                                    'git-islands-diff-deleted (- lc rc))
-                      (git-islands-diff-whole-lines (car added) (cdr added)
-                                                    'git-islands-diff-added (- rc lc)))
+                    ;; Reuse the blocks computed before adding any EOF newline.
+                    (when-let* ((blocks (gethash hunk (git-islands-diff-session-refinements session))))
+                      (git-islands-diff-refine buffer removed buffer added blocks))
                     ;; The hunk's actions take the actions' column of its first line.
                     (let ((icons (concat
                                   (when revert
                                     (git-islands-diff-gutter-icon
-                                     'left-margin "diff/revert@14x14" "Revert (C-c C-r)"
+                                     'left-margin "diff/revert@14x14" "Revert entire hunk (C-c C-r)"
                                      (lambda () (git-islands-diff-revert-hunk hunk))))
                                   (when (git-islands-diff-session-index session)
                                     (let ((staged (memq hunk (git-islands-diff-session-staged session))))
@@ -1273,10 +1816,14 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
                                        'left-margin
                                        (if staged "diff/gutterCheckBoxSelected@14x14"
                                          "diff/gutterCheckBox@14x14")
-                                       (if staged "Unstage (C-c C-s)" "Stage (C-c C-s)")
+                                       (if staged "Unstage entire hunk (C-c C-s)"
+                                         "Stage entire hunk (C-c C-s)")
                                        (lambda () (git-islands-diff-stage-hunk hunk))))))))
-                      (when-let* ((overlay (seq-find (lambda (overlay) (overlay-get overlay 'before-string))
-                                                     (overlays-in hunk-start hunk-start))))
+                      (when-let* ((overlay (seq-find
+                                            (lambda (o)
+                                              (and (overlay-get o 'before-string)
+                                                   (not (overlay-get o 'git-islands-inline))))
+                                            (overlays-in hunk-start hunk-start))))
                         (overlay-put overlay 'before-string
                                      (concat (overlay-get overlay 'before-string) icons)))))))
               (mark-lines right new (- (with-current-buffer right (line-number-at-pos (point-max) t))
@@ -1303,6 +1850,12 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
       (setq-local display-line-numbers nil)
       (let ((git-islands-diff-line-numbers nil))
         (git-islands-diff-mode 1))
+      (add-to-invisibility-spec 'git-islands-context)
+      (let ((map (copy-keymap (cdr git-islands-diff--override))))
+        (define-key map (kbd "TAB") #'git-islands-diff-toggle-fold)
+        (define-key map (kbd "<backtab>") #'git-islands-diff-expand-all)
+        (define-key map (kbd "C-c TAB") #'git-islands-diff-collapse-all)
+        (setcdr git-islands-diff--override map))
       (setq-local header-line-format '(:eval (git-islands-diff-header 'unified))))
     buffer))
 
@@ -1317,29 +1870,37 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
     (setf (git-islands-diff-session-unified session) nil
           (git-islands-diff-session-unified-tick session) nil)))
 
-(defun git-islands-diff-focus (session hunk line)
-  "Center the right pane or unified view of SESSION at HUNK or right LINE."
+(defun git-islands-diff-focus (session hunk line &optional position)
+  "Center SESSION at HUNK or right LINE.
+POSITION is an optional (LEFT . ROW) within the destination hunk."
   (let* ((hunks (git-islands-diff-session-hunks session))
          (unified (git-islands-diff-session-unified session))
-         (window (car (last (git-islands-diff-session-windows session))))
+         (windows (git-islands-diff-session-windows session))
+         (window (if (car position) (car windows) (car (last windows))))
          (target (or hunk (and (not line) (car hunks)))))
     (when (and (window-live-p window) (or line target))
       (with-selected-window window
         (goto-char
          (git-islands-diff-line-position
-          (cond ((and unified target)
-                 (nth (seq-position hunks target #'eq) git-islands-diff--unified-starts))
-                (target (car (git-islands-diff-side-lines target nil)))
+          (cond (target
+                 (+ (or (cdr position) 0)
+                    (if unified
+                        (nth (seq-position hunks target #'eq) git-islands-diff--unified-starts)
+                      (car (git-islands-diff-side-lines target (car position))))))
                 (unified
                  (+ line (cl-loop for item in hunks
                                   when (<= (car (git-islands-diff-side-lines item nil)) line)
                                   sum (git-islands-hunk-left-count item))))
                 (t line))))
+        (when (and unified (not target) line)
+          (dolist (o git-islands-diff--folds)
+            (when (<= (overlay-start o) (point) (overlay-end o))
+              (git-islands-diff-open-fold o))))
         (recenter)))))
 
-(defun git-islands-diff-layout (session viewer &optional hunk line)
+(defun git-islands-diff-layout (session viewer &optional hunk line position)
   "Show SESSION in VIEWER, `side-by-side' or `unified', in the selected window.
-Point goes to HUNK, or to the first difference."
+Point goes to POSITION within HUNK, LINE, or the first difference."
   (let ((left (git-islands-diff-session-left session))
         (right (git-islands-diff-session-right session)))
     (let ((main (window-main-window)))
@@ -1350,13 +1911,14 @@ Point goes to HUNK, or to the first difference."
                                (git-islands-diff-session-unified session))
                           (setf (git-islands-diff-session-unified session)
                                 (git-islands-diff-unified-buffer session)))))
-          (git-islands-diff-unified-render session)
+          (git-islands-diff-with-display-update session
+            (git-islands-diff-unified-render session))
           (set-window-buffer (selected-window) buffer)
           (set-buffer buffer)
           (unless (equal (window-margins) (cons left-margin-width right-margin-width))
             (set-window-margins nil left-margin-width right-margin-width))
           (setf (git-islands-diff-session-windows session) (list (selected-window)))
-          (git-islands-diff-focus session hunk line))
+          (git-islands-diff-focus session hunk line position))
       (let ((left-window (selected-window))
             ;; Use the actual split rules, independent of split-width-threshold.
             (right-window (condition-case err (split-window-right)
@@ -1371,8 +1933,8 @@ Point goes to HUNK, or to the first difference."
             (unless (equal (window-margins window) (cons left-margin-width right-margin-width))
               (set-window-margins window left-margin-width right-margin-width))))
         (git-islands-diff-size-fillers session)
-        (select-window right-window)
-        (git-islands-diff-focus session hunk line)))))
+        (select-window (if (car position) left-window right-window))
+        (git-islands-diff-focus session hunk line position)))))
 
 (defun git-islands-diff-right-line (session)
   "Map an unchanged row of SESSION to its working-copy line."
@@ -1385,18 +1947,47 @@ Point goes to HUNK, or to the first difference."
           ((git-islands-diff-left-p) (git-islands-diff-map-line hunks line t))
           (t line))))
 
+(defun git-islands-diff-block-position (session hunk)
+  "Map the current row in HUNK to (LEFT . ROW) in the other viewer.
+Follow the same block as navigation, even across unequal line counts.
+Unified stops prefer the old text.  In a split view prefer the working
+copy unless the block exists only on the left."
+  (let* ((unified (eq (current-buffer) (git-islands-diff-session-unified session)))
+         (count (git-islands-hunk-left-count hunk))
+         (start (if unified
+                    (nth (seq-position (git-islands-diff-session-hunks session) hunk #'eq)
+                         git-islands-diff--unified-starts)
+                  (car (git-islands-diff-side-lines hunk (git-islands-diff-left-p)))))
+         (row (- (line-number-at-pos) start))
+         (left (if unified (< row count) (git-islands-diff-left-p)))
+         (old 0) (new 0))
+    (when (and unified (not left)) (cl-decf row count))
+    (catch 'found
+      (dolist (block (gethash hunk (git-islands-diff-session-refinements session)))
+        (let* ((lc (git-islands-diff-block-left-lines block))
+               (rc (git-islands-diff-block-right-lines block))
+               (within (- row (if left old new))))
+          (when (< within (if left lc rc))
+            (throw 'found
+                   (cond ((and unified (zerop rc)) (cons t (+ old within)))
+                         (unified (cons nil (+ new (min within (1- rc)))))
+                         ((zerop lc) (cons nil (+ count new within)))
+                         (t (cons nil (+ old (min within (1- lc))))))))
+          (cl-incf old lc)
+          (cl-incf new rc))))))
+
 (defun git-islands-diff-toggle-viewer ()
   "Switch the diff between the side-by-side and the unified viewer."
   (interactive)
-  (let ((session git-islands-diff-current))
-    (git-islands-diff-validate session)
-    (let ((viewer (if (buffer-live-p (git-islands-diff-session-unified session))
-                      'side-by-side 'unified))
-          (hunk (git-islands-diff-hunk-at session)))
-      (git-islands-diff-layout session viewer hunk
-                               (and (not hunk) (git-islands-diff-right-line session)))
-      (unless (git-islands-diff-session-snapshot session)
-        (setq git-islands-diff-viewer viewer)))))
+  (let* ((session (git-islands-diff-current-display))
+         (viewer (if (buffer-live-p (git-islands-diff-session-unified session))
+                     'side-by-side 'unified))
+         (hunk (git-islands-diff-hunk-at session)))
+    (git-islands-diff-layout session viewer hunk
+                             (and (not hunk) (git-islands-diff-right-line session))
+                             (and hunk (git-islands-diff-block-position session hunk)))
+    (unless (git-islands-diff-session-snapshot session)
+      (setq git-islands-diff-viewer viewer))))
 
 (defun git-islands-diff-quit (&optional frame)
   "Close the diff in FRAME, defaulting to the selected frame."
@@ -1481,7 +2072,16 @@ difference, else how many differences there are."
                              (goto-char (window-point window))
                              (git-islands-diff-hunk-at session))))))
          (index (and hunk (seq-position (git-islands-diff-session-hunks session) hunk #'eq))))
-    (cond (index (format "%d of %d" (1+ index) count))
+    (cond ((or (eq (git-islands-diff-session-highlight session) 'split)
+               (not (eq (git-islands-diff-session-whitespace session) 'exact)))
+           ;; Display stops can differ across panes.  Keep the total explicit
+           ;; and avoid walking all display blocks on every pixel scroll.
+           (format "%d Git %s · %s%s" count (if (= count 1) "hunk" "hunks")
+                   (git-islands-diff-session-highlight session)
+                   (if (eq (git-islands-diff-session-whitespace session) 'exact) ""
+                     (format " · %s" (git-islands-diff-session-whitespace session)))))
+          ((git-islands-diff-session-range session) "1 difference")
+          (index (format "%d of %d" (1+ index) count))
           ((zerop count) "No differences")
           ((= count 1) "1 difference")
           (t (format "%d differences" count)))))
@@ -1506,7 +2106,9 @@ closes; the unified viewer's header has all of these."
          (spacer (tool-islands-header-space '(12)))
          ;; Pixel scrolling evaluates both headers several times per event.
          ;; Reuse their measured strings and button keymaps while inputs match.
-         (key (list side width inset position spacer
+         (key (list side width inset position spacer (and git-islands-diff--folds t)
+                    (git-islands-diff-session-highlight session)
+                    (git-islands-diff-session-whitespace session)
                     (git-islands-diff-session-path session)
                     (git-islands-diff-session-left-label session)
                     (git-islands-diff-session-right-label session)
@@ -1528,7 +2130,10 @@ closes; the unified viewer's header has all of these."
                                        (git-islands-diff-session-right-label session)))
                       (left (git-islands-diff-session-left-label session))
                       (t (git-islands-diff-session-right-label session))))
-         (title (concat (propertize label 'face 'tool-islands-title)
+         (range (git-islands-diff-session-range session))
+         (title (concat (when (and range (or left unified))
+                          (tool-islands-ui-text "Diff for Range   " 'tool-islands-dim))
+                        (propertize label 'face 'tool-islands-title)
                         (tool-islands-ui-text (concat "  " (git-islands-diff-session-path session))
                                         'tool-islands-dim)
                         ;; Read-only sides carry IntelliJ's lock.
@@ -1537,7 +2142,8 @@ closes; the unified viewer's header has all of these."
                                   (expui-icons-icon "general/locked" :face 'tool-islands-neutral-icon)))))
          (moves (when (or left unified)
                   (concat
-                   (when (>= width 100)
+                   (when (and (or (not range) (eq (git-islands-diff-session-highlight session) 'split))
+                              (>= width 100))
                      (git-islands-diff-buttons
                       '(("general/up" git-islands-diff-previous "Previous Difference (S-F7)")
                         ("general/down" git-islands-diff-next "Next Difference (F7)"))))
@@ -1553,6 +2159,14 @@ closes; the unified viewer's header has all of these."
                               "Side-by-side Viewer (C-c C-u)"))
                          '(("diff/unified" git-islands-diff-toggle-viewer
                             "Unified Viewer (C-c C-u)"))))
+                     (when (and unified git-islands-diff--folds (>= width 420))
+                       '(("general/expandAll" git-islands-diff-expand-all "Expand All (S-TAB)")
+                         ("general/collapseAll" git-islands-diff-collapse-all "Collapse All (C-c TAB)")))
+                     (when (>= width 240)
+                       (list (list "general/settings" #'git-islands-diff-settings
+                                   (format "Diff Settings (C-c C-h) · %s · %s"
+                                           (git-islands-diff-session-highlight session)
+                                           (git-islands-diff-session-whitespace session)))))
                      (when (and (git-islands-diff-session-step session) (>= width 200))
                        '(("general/left" git-islands-diff-previous-file
                           "Compare Previous File (C-c C-b)")
@@ -1599,7 +2213,7 @@ nil when there is none.  `git-islands-diff-viewer' chooses the viewer."
                            before after source left-path head)))
 
 (defun git-islands-diff-open (root path left-rev left-label right-rev right-label step
-                                  before after source left-path head &optional snapshot hunk line)
+                                  before after source left-path head &optional snapshot hunk line range)
   "Start a prepared comparison, unwinding partially installed sessions."
   (let* ((owns-right (not source))
          (left (git-islands-diff-blob-buffer (or left-label left-rev "empty") root path
@@ -1623,7 +2237,7 @@ nil when there is none.  `git-islands-diff-viewer' chooses the viewer."
                    :stage (and source (cdr before) (not left-path) (car (member left-rev '("HEAD" ""))))
                    :display-only (not (cdr before))
                    :original-file (and source (file-truename (expand-file-name path root)))
-                   :snapshot snapshot :owns-right owns-right
+                   :snapshot snapshot :range range :owns-right owns-right
                    :saved-header (with-current-buffer right
                                    (cons (local-variable-p 'header-line-format)
                                          header-line-format)))))
@@ -1646,6 +2260,11 @@ nil when there is none.  `git-islands-diff-viewer' chooses the viewer."
                            (cons (copy-marker (point-min)) (copy-marker (point-max) t)))
                      (widen))
                    (git-islands-diff-mode 1)
+                   (when range
+                     (setq-local display-line-numbers-offset
+                                 (if (eq buffer left) (git-islands-range-left-offset range)
+                                   (git-islands-range-right-offset range)))
+                     (when display-line-numbers (setq-local display-line-numbers t)))
                    (setq-local header-line-format
                                `(:eval (git-islands-diff-header ,(eq buffer left))))))
                ;; The gutter between the sides holds the hunks' actions.
@@ -1653,7 +2272,7 @@ nil when there is none.  `git-islands-diff-viewer' chooses the viewer."
                  (with-current-buffer left (setq-local right-margin-width 2)))
                (when (git-islands-diff-session-stage session)
                  (with-current-buffer right (setq-local left-margin-width 2)))
-               (git-islands-diff-refresh session)
+               (git-islands-diff-refresh session (or hunk line))
                (let ((viewer (cond
                               (snapshot (if (>= (window-total-width (window-main-window)) 94)
                                             'side-by-side 'unified))

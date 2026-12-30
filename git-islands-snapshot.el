@@ -206,41 +206,64 @@ bounds on working-copy actions.  ORIGIN identifies the owning integration."
   "Revert HUNK and refresh the private panes of SESSION."
   (let* ((snapshot (git-islands-diff-session-snapshot session))
          (source (git-islands-snapshot-source snapshot))
+         (range (git-islands-diff-session-range session))
+         (original (if range (git-islands-range-original range) hunk))
          (ordinal (seq-position (git-islands-snapshot-hunks snapshot) hunk #'eq)))
-    (when (git-islands-snapshot-revert snapshot hunk
+    (when (git-islands-snapshot-revert snapshot original
                                       (lambda () (git-islands-diff-validate session hunk)))
       (let (done)
         (unwind-protect
             (progn
               (with-current-buffer source
                 (run-hooks 'git-islands-snapshot-after-revert-hook))
-              (setf (git-islands-snapshot-tick snapshot) (buffer-chars-modified-tick source)
-                    (git-islands-snapshot-right snapshot) (git-islands-snapshot-text source))
-              (with-current-buffer (git-islands-diff-session-right session)
-                (let ((inhibit-read-only t))
-                  (erase-buffer)
-                  (insert (git-islands-snapshot-right snapshot))
-                  (set-buffer-modified-p nil)))
-              (setf (git-islands-snapshot-left-ranges snapshot) nil
-                    (git-islands-snapshot-right-ranges snapshot) nil
-                    (git-islands-diff-session-left-tick session) nil
-                    (git-islands-snapshot-hunks snapshot)
-                    (git-islands-snapshot-compare (git-islands-snapshot-left snapshot)
-                                                  (git-islands-snapshot-right snapshot)))
-              (if-let* ((hunks (git-islands-snapshot-hunks snapshot)))
-                  (progn
-                    (git-islands-diff-refresh session)
-                    (git-islands-diff-focus session (or (nth ordinal hunks) (car (last hunks))) nil))
-                (git-islands-diff-close session))
+              (if range
+                  (git-islands-diff-close session)
+                (setf (git-islands-snapshot-tick snapshot) (buffer-chars-modified-tick source)
+                      (git-islands-snapshot-right snapshot) (git-islands-snapshot-text source))
+                (with-current-buffer (git-islands-diff-session-right session)
+                  (let ((inhibit-read-only t))
+                    (erase-buffer)
+                    (insert (git-islands-snapshot-right snapshot))
+                    (set-buffer-modified-p nil)))
+                (setf (git-islands-snapshot-left-ranges snapshot) nil
+                      (git-islands-snapshot-right-ranges snapshot) nil
+                      (git-islands-diff-session-left-tick session) nil
+                      (git-islands-snapshot-hunks snapshot)
+                      (git-islands-snapshot-compare (git-islands-snapshot-left snapshot)
+                                                    (git-islands-snapshot-right snapshot)))
+                (if-let* ((hunks (git-islands-snapshot-hunks snapshot)))
+                    (progn
+                      (git-islands-diff-refresh session)
+                      (git-islands-diff-focus session (or (nth ordinal hunks) (car (last hunks))) nil))
+                  (git-islands-diff-close session)))
               (setq done t))
           (unless done
             (git-islands-diff-close session)
             (message "Change reverted. Refresh failed, undo in the source buffer")))))))
 
+(defun git-islands-snapshot-excerpt (text hunk left offset)
+  "Cut TEXT around HUNK on side LEFT, skipping OFFSET lines."
+  (with-temp-buffer
+    (insert text)
+    (let ((start (git-islands-diff-line-position (1+ offset))))
+      (goto-char (cdr (git-islands-snapshot-range hunk left)))
+      (forward-line 1)
+      (buffer-substring-no-properties start (point)))))
+
+(defun git-islands-snapshot-focus (hunk)
+  "Translate HUNK to excerpt coordinates with one leading context line."
+  (let* ((local (copy-git-islands-hunk hunk))
+         (lo (max 0 (- (car (git-islands-diff-side-lines hunk t)) 2)))
+         (ro (max 0 (- (car (git-islands-diff-side-lines hunk nil)) 2))))
+    (cl-decf (git-islands-hunk-left-start local) lo)
+    (cl-decf (git-islands-hunk-right-start local) ro)
+    (make-git-islands-range :original hunk :local local :left-offset lo :right-offset ro)))
+
 ;;;###autoload
-(cl-defun git-islands-diff-show-snapshot (snapshot &key line hunk overview)
+(cl-defun git-islands-diff-show-snapshot (snapshot &key line hunk overview range)
   "Open SNAPSHOT at HUNK or absolute LINE.
-OVERVIEW skips selection and disables writes."
+OVERVIEW skips selection and disables writes.
+RANGE limits a unique selection to one change and one line of context."
   (when (or (frame-parent) (window-dedicated-p) (window-parameter nil 'window-side)
             (frame-parameter nil 'git-islands-merge) (frame-parameter nil 'git-islands-diff))
     (user-error "Close any comparison or merge and use an editor window"))
@@ -248,7 +271,10 @@ OVERVIEW skips selection and disables writes."
   (let* ((copy (copy-git-islands-snapshot snapshot))
          (hunks (git-islands-snapshot-hunks copy))
          (match (and line (git-islands-snapshot-match copy line)))
-         (chosen (unless overview (or hunk match))))
+         (chosen (unless overview (or hunk match)))
+         (focus (and range chosen (git-islands-snapshot-focus chosen)))
+         (left (git-islands-snapshot-left copy))
+         (right (git-islands-snapshot-right copy)))
     (unless hunks (user-error "No differences"))
     (when (and hunk (or (not (memq hunk hunks)) (and line (not (eq hunk match)))))
       (user-error "Change does not belong to this comparison"))
@@ -257,8 +283,11 @@ OVERVIEW skips selection and disables writes."
      (git-islands-snapshot-root copy) (git-islands-snapshot-path copy) nil
      (git-islands-snapshot-label (git-islands-snapshot-base copy)) nil
      (git-islands-snapshot-label (git-islands-snapshot-target copy)) nil
-     (cons (git-islands-snapshot-left copy) t) (git-islands-snapshot-right copy)
-     nil nil nil copy chosen line)))
+     (cons (if focus (git-islands-snapshot-excerpt left chosen t (git-islands-range-left-offset focus))
+             left) t)
+     (if focus (git-islands-snapshot-excerpt right chosen nil (git-islands-range-right-offset focus))
+       right)
+     nil nil nil copy (if focus (git-islands-range-local focus) chosen) (unless focus line) focus)))
 
 (provide 'git-islands-snapshot)
 ;;; git-islands-snapshot.el ends here
