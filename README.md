@@ -11,7 +11,11 @@ IntelliJ-style Git tool windows for Emacs, drawn in Emacs and driven by
   A file's checkbox is the index, so checking a file stages it. The
   commit message sits below, with Amend and Commit and Push.
 - **Git log**: commits with their graph, filters by branch, user, date,
-  path and text, a branches pane and a details pane. Select several
+  path and text, a branches pane and a details pane. Above the history,
+  select Unstaged, Staged, Untracked or Conflicts to see the files in that
+  group. Open a file with Enter or a double-click. A partially staged file
+  appears in both Unstaged and Staged, each showing its own diff. Press
+  `g` in the log to refresh local changes and history. Select several
   commits with Shift and Cmd-click to cherry-pick, revert or compare them.
 - **Branches popup**: checkout, new branch, update, push, merge and rebase.
 - **Diffs and merges**: side-by-side and unified diffs, with stage and

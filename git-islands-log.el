@@ -28,6 +28,7 @@
 (require 'git-islands-log-graph)
 (require 'git-islands-branches)
 (require 'git-islands-diff)
+(require 'git-islands-merge)
 
 (declare-function magit-show-commit "magit-diff" (rev &optional args files module))
 (declare-function magit-diff-range "magit-diff" (rev-or-range &optional args files))
@@ -229,6 +230,13 @@ short; with FULL every name shows in full, as the details pane does."
               tags))
      gap)))
 
+;;;; Local changes
+
+;; These rows have no revision.  Keep them out of commit pagination, graph
+;; lanes, range selection and commands that take a hash.
+(cl-defstruct (git-islands-local (:constructor git-islands-local-create))
+  kind label icon entries)
+
 ;;;; Table buffer
 
 (defvar git-islands-log-page 1000 "Commits read at a time.")
@@ -238,6 +246,7 @@ short; with FULL every name shows in full, as the details pane does."
 (defvar-local git-islands-log-root nil "Repository the log lists.")
 (defvar-local git-islands-log-filters nil
   "The log's filters, a plist of :branch, :user, :since, :path and :text.")
+(defvar-local git-islands-log-locals nil "Local change groups above the history.")
 (defvar-local git-islands-log-graph nil "Lanes after the commits listed so far.")
 (defvar-local git-islands-log-count 0 "Commits listed so far.")
 (defvar-local git-islands-log-columns 1 "Lanes the graph column is wide.")
@@ -250,7 +259,7 @@ is live does not tell whether the page is in.")
 (defvar-local git-islands-log-head nil "The checked-out commit.")
 (defvar-local git-islands-log-select nil "Commit to select once it is listed.")
 (defvar-local git-islands-log-shown nil
-  "Commit the details pane shows, or the list of commits when several.")
+  "Local group, commit or list of commits selected for the details pane.")
 (defvar-local git-islands-log-marked nil
   "Hashes of the selected commits when several are, or nil.
 Nil selects the commit at `git-islands-log-row' alone.")
@@ -308,7 +317,8 @@ Nil selects the commit at `git-islands-log-row' alone.")
   (add-hook 'window-scroll-functions #'git-islands-log-scrolled nil t)
   (add-hook 'pre-command-hook #'git-islands-log-before-command nil t)
   (add-hook 'post-command-hook #'git-islands-log-after-command nil t)
-  (add-hook 'kill-buffer-hook #'git-islands-log-stop nil t))
+  (add-hook 'kill-buffer-hook #'git-islands-log-stop nil t)
+  (add-hook 'kill-buffer-hook (lambda () (git-islands-unwatch git-islands-log-root)) nil t))
 
 (defun git-islands-log-buffer (root)
   "Return the log of ROOT, creating it if needed."
@@ -320,7 +330,8 @@ Nil selects the commit at `git-islands-log-row' alone.")
           (setq git-islands-log-root root
                 ;; The current branch, as the branches pane first selects.
                 git-islands-log-filters (list :branch "HEAD"))
-          (git-islands-log-reload)
+          (git-islands-watch root)
+          (git-islands-log-reload t)
           (current-buffer)))))
 
 (defun git-islands-log-graph-p ()
@@ -357,6 +368,101 @@ Filtering by user or text leaves gaps the graph cannot join."
               (details (get-buffer (git-islands-log-details-name root))))
     (with-current-buffer details (git-islands-details-stop))))
 
+(defun git-islands-log-local-groups (status)
+  "Group STATUS by the two sides of the index, respecting the log filters."
+  (let ((branch (plist-get git-islands-log-filters :branch))
+        (path (plist-get git-islands-log-filters :path))
+        conflicts unstaged staged untracked)
+    (when (and status
+               (or (null branch) (equal branch "HEAD")
+                   (equal branch (git-islands-status-branch status)))
+               (not (or (plist-get git-islands-log-filters :user)
+                        (plist-get git-islands-log-filters :since)
+                        (plist-get git-islands-log-filters :text))))
+      ;; The Commit panel updates the shared status entries optimistically.
+      ;; Keep each side's status independent until Git confirms the change.
+      (dolist (entry (git-islands-status-entries status))
+        (when (or (member path '(nil "." "./"))
+                  (equal path (git-islands-entry-path entry))
+                  (string-prefix-p (file-name-as-directory path) (git-islands-entry-path entry)))
+          (pcase (git-islands-entry-kind entry)
+            ('unmerged (push (copy-git-islands-entry entry) conflicts))
+            ('untracked (push (copy-git-islands-entry entry) untracked))
+            ('changed
+             (when (git-islands-entry-staged-p entry)
+               (let ((index (copy-git-islands-entry entry)))
+                 (setf (git-islands-entry-worktree index) ?.)
+                 (push index staged)))
+             (when (git-islands-entry-unstaged-p entry)
+               ;; A staged rename or addition can have further edits at
+               ;; its new path.  Compare those against that index path.
+               (let ((work (copy-git-islands-entry entry)))
+                 (setf (git-islands-entry-index work) ?.)
+                 (unless (memq (git-islands-entry-worktree work) '(?R ?C))
+                   (setf (git-islands-entry-orig work) nil))
+                 (push work unstaged)))))))
+      (cl-flet ((group (kind label icon entries)
+                  (when entries
+                    (git-islands-local-create :kind kind :label label :icon icon
+                                              :entries (nreverse entries)))))
+        (delq nil (list (group 'conflicts "Conflicts" "vcs/merge" conflicts)
+                        (group 'unstaged "Unstaged" "vcs/changes" unstaged)
+                        (group 'staged "Staged" "vcs/patchApplied" staged)
+                        (group 'untracked "Untracked" "vcs/showUnversionedFiles" untracked)))))))
+
+(defun git-islands-log-insert-locals (groups)
+  "Insert nonempty local GROUPS at point."
+  (setq git-islands-log-locals groups)
+  (dolist (group groups)
+    (let ((start (point)))
+      (insert (tool-islands-icon (git-islands-local-icon group)) (tool-islands-gap)
+              (propertize (git-islands-local-label group) 'face 'git-islands-group)
+              (propertize (format "  %d" (length (git-islands-local-entries group)))
+                          'face 'tool-islands-dim)
+              "\n")
+      (put-text-property start (point) 'git-islands-local group))))
+
+(defun git-islands-log-update-locals (status)
+  "Replace only the local rows, keeping the selection in the loaded history."
+  (let ((groups (git-islands-log-local-groups status)))
+    (unless (equal groups git-islands-log-locals)
+      (let* ((inhibit-read-only t)
+             (row (or git-islands-log-row (pos-bol)))
+             (selected (get-text-property row 'git-islands-local))
+             (old-start (if (zerop git-islands-log-count) (point-max)
+                          (save-excursion
+                            (goto-char (point-min))
+                            (forward-line (length git-islands-log-locals))
+                            (point))))
+             (old-point (point))
+             ;; Window points at the insertion boundary stay before new
+             ;; text.  Other history positions move with their commits.
+             (first-row-windows
+              (and (> git-islands-log-count 0)
+                   (seq-filter (lambda (w) (= (window-point w) old-start))
+                               (get-buffer-window-list (current-buffer) nil t)))))
+        (delete-region (point-min) old-start)
+        (goto-char (point-min))
+        (git-islands-log-insert-locals groups)
+        (dolist (window first-row-windows)
+          (unless (= (window-point window) (point))
+            (set-window-point window (point))))
+        (let ((delta (- (point) old-start)))
+          (cond
+           ((and (> git-islands-log-count 0) (>= row old-start))
+            (setq git-islands-log-row (+ row delta))
+            (goto-char (max (point-min) (+ old-point delta))))
+           (t
+            (goto-char (point-min))
+            (when selected
+              (forward-line (or (cl-position (git-islands-local-kind selected) groups
+                                             :key #'git-islands-local-kind) 0)))
+            (setq git-islands-log-row (point)))))
+        (when (and (zerop (buffer-size)) git-islands-log-done)
+          (git-islands-log-insert-empty))
+        (tool-islands-highlight)
+        (git-islands-log-update-details)))))
+
 (defun git-islands-log-stop ()
   "Stop reading commits and their details."
   (git-islands-log-cancel-details)
@@ -365,12 +471,17 @@ Filtering by user or text leaves gaps the graph cannot join."
     (delete-process git-islands-log-process))
   (setq git-islands-log-process nil))
 
-(defun git-islands-log-reload ()
-  "Read the commits again from the start, as after a filter changed."
+(defun git-islands-log-reload (&optional keep-status)
+  "Read history and local changes again, reusing status when KEEP-STATUS."
   (interactive)
   (git-islands-log-stop)
+  (unless keep-status
+    (git-islands-status-fetch git-islands-log-root))
   (let ((inhibit-read-only t))
-    (erase-buffer))
+    (erase-buffer)
+    (git-islands-log-insert-locals
+     (git-islands-log-local-groups (git-islands-status git-islands-log-root)))
+    (goto-char (point-min)))
   (cl-incf git-islands-log-generation)
   (setq git-islands-log-graph (git-islands-graph-create)
         git-islands-log-count 0
@@ -409,7 +520,7 @@ Filtering by user or text leaves gaps the graph cannot join."
                                (setq git-islands-log-process nil)
                                (when (< (- git-islands-log-count start) git-islands-log-page)
                                  (setq git-islands-log-done t))
-                               (when (zerop git-islands-log-count)
+                               (when (and (zerop git-islands-log-count) (null git-islands-log-locals))
                                  (git-islands-log-insert-empty))
                                (git-islands-log-after-batch))))))))))
 
@@ -471,6 +582,8 @@ A window too narrow for the column hides it; see
 
 (defun git-islands-log-insert-empty ()
   "Say that no commit matches the filters."
+  (setq git-islands-log-shown nil)
+  (git-islands-log-show-details (current-buffer))
   (let ((inhibit-read-only t))
     (save-excursion
       (goto-char (point-max))
@@ -648,7 +761,7 @@ Rows outside the viewport are fitted on demand when scrolled into view."
         hashes)
     (save-excursion
       (goto-char (min start end))
-      (while (<= (point) (max start end))
+      (while (and (not (eobp)) (<= (point) (max start end)))
         (when-let* ((hash (git-islands-log-hash))) (push hash hashes))
         (forward-line 1)))
     (setq git-islands-log-marked (nreverse hashes))))
@@ -657,9 +770,10 @@ Rows outside the viewport are fitted on demand when scrolled into view."
   "Move LINES rows, extending the selection from its anchor."
   (unless git-islands-log-marked
     (setq git-islands-log-anchor (git-islands-log-hash)))
-  (forward-line lines)
-  (unless (get-text-property (pos-bol) 'git-islands-commit)
-    (forward-line (- (cl-signum lines))))
+  (let ((start (point)))
+    (forward-line lines)
+    (unless (get-text-property (pos-bol) 'git-islands-commit)
+      (goto-char start)))
   (when git-islands-log-anchor
     (git-islands-log-select-range git-islands-log-anchor)))
 
@@ -758,9 +872,9 @@ Rows outside the viewport are fitted on demand when scrolled into view."
                      (memq this-command '(next-line previous-line
                                           beginning-of-buffer end-of-buffer))
                      (memq this-command git-islands-log-selecting-commands))))
-    (unless (or (and (eql (pos-bol) git-islands-log-row)
-                     (not (git-islands-log-click-p)))
-                (memq this-command git-islands-log-selecting-commands))
+    (when (or (get-text-property (pos-bol) 'git-islands-local)
+              (and (not (memq this-command git-islands-log-selecting-commands))
+                   (or (git-islands-log-click-p) (not (eql (pos-bol) git-islands-log-row)))))
       (setq git-islands-log-marked nil
             git-islands-log-anchor nil))
     (setq git-islands-log-row (pos-bol)))
@@ -768,31 +882,37 @@ Rows outside the viewport are fitted on demand when scrolled into view."
   (tool-islands-highlight)
   (when-let* ((window (get-buffer-window (current-buffer))))
     (git-islands-log-maybe-more window))
+  (git-islands-log-update-details))
+
+(defun git-islands-log-update-details ()
+  "Show the selected local group or commits without changing the selection."
   (let* ((commits (delq nil (mapcar (lambda (row) (get-text-property row 'git-islands-commit))
                                     (git-islands-log-selected-rows))))
-         (shown (if (cdr commits) commits (car commits))))
+         (shown (or (if (cdr commits) commits (car commits))
+                    (get-text-property (or git-islands-log-row (pos-bol)) 'git-islands-local))))
     (when (or (and git-islands-log-details-timer (git-islands-log-click-p))
               (not (equal (git-islands-log-show-key shown)
                           (git-islands-log-show-key git-islands-log-shown))))
       (setq git-islands-log-shown shown)
       (git-islands-log-cancel-details)
       ;; A click is an explicit choice.  Coalesce keyboard navigation.
-      (if (git-islands-log-click-p)
+      (if (or (null shown) (git-islands-local-p shown) (git-islands-log-click-p))
           (git-islands-log-show-details (current-buffer))
         (setq git-islands-log-details-timer
               (run-with-idle-timer 0.05 nil #'git-islands-log-show-details (current-buffer)))))))
 
 (defun git-islands-log-on-status (root)
-  "Read ROOT's log again once its HEAD moved, keeping the selected commit."
+  "Update ROOT's local rows.  Reload history only when HEAD moves."
   (when-let* ((status (git-islands-status root)))
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer
-        (when (and (derived-mode-p 'git-islands-log-mode) (equal git-islands-log-root root)
-                   (not (equal (git-islands-status-head status) git-islands-log-head)))
-          (when-let* ((commit (get-text-property (or git-islands-log-row (pos-bol))
-                                               'git-islands-commit)))
-            (setq git-islands-log-select (git-islands-commit-hash commit)))
-          (git-islands-log-reload))))))
+        (when (and (derived-mode-p 'git-islands-log-mode) (equal git-islands-log-root root))
+          (if (equal (git-islands-status-head status) git-islands-log-head)
+              (git-islands-log-update-locals status)
+            (when-let* ((commit (get-text-property (or git-islands-log-row (pos-bol))
+                                                   'git-islands-commit)))
+              (setq git-islands-log-select (git-islands-commit-hash commit)))
+            (git-islands-log-reload t)))))))
 
 (add-hook 'git-islands-status-functions #'git-islands-log-on-status)
 
@@ -845,7 +965,7 @@ open, and the open filter's own chip closes it, so popups never stack."
   (setq git-islands-log-filters (plist-put git-islands-log-filters key
                                            (unless (and (stringp value) (string-empty-p value))
                                              value)))
-  (git-islands-log-reload)
+  (git-islands-log-reload t)
   (git-islands-refs-follow git-islands-log-root)
   (force-mode-line-update))
 
@@ -902,7 +1022,7 @@ open, and the open filter's own chip closes it, so popups never stack."
   "Show every commit of every branch again."
   (interactive)
   (setq git-islands-log-filters nil)
-  (git-islands-log-reload)
+  (git-islands-log-reload t)
   (git-islands-refs-follow git-islands-log-root)
   (force-mode-line-update))
 
@@ -930,14 +1050,16 @@ As in IntelliJ, a chip names its value only once one is set."
 ;;;; Commands on commits
 
 (defun git-islands-log-show-commit ()
-  "Show the selected commits' changes in the editor."
+  "Focus the local files or show the selected commits' changes in the editor."
   (interactive)
-  (let ((commits (git-islands-log-selected)))
-    (if (cdr commits)
-        (git-islands-log-show-range git-islands-log-root commits)
-      (let ((default-directory git-islands-log-root))
-        (git-islands-magit)
-        (git-islands-in-editor #'magit-show-commit (git-islands-commit-hash (car commits)))))))
+  (if (git-islands-local-p git-islands-log-shown)
+      (git-islands-log-focus-details)
+    (let ((commits (git-islands-log-selected)))
+      (if (cdr commits)
+          (git-islands-log-show-range git-islands-log-root commits)
+        (let ((default-directory git-islands-log-root))
+          (git-islands-magit)
+          (git-islands-in-editor #'magit-show-commit (git-islands-commit-hash (car commits))))))))
 
 (defun git-islands-log-show-range (root commits)
   "Show the changes of COMMITS of ROOT, newest first, as one diff."
@@ -1092,7 +1214,7 @@ Each is (LABEL . FUNCTION); one commit has more, as IntelliJ's log."
 
 (defvar-local git-islands-details-root nil)
 (defvar-local git-islands-details-commit nil
-  "Commit the pane shows, or the list of commits, newest first, when several.")
+  "Local group, commit or list of commits shown in the pane.")
 (defvar-local git-islands-details-width nil "Pane width the message was broken for.")
 (defvar-local git-islands-details-process nil "Git process reading the current selection.")
 (defvar-local git-islands-details-draw-timer nil "Retry an interrupted file tree draw.")
@@ -1247,13 +1369,16 @@ For a continuous first-parent selection, return the net tree changes."
                      (git-islands-details-redraw "Could not read commit"))))))))))
 
 (defun git-islands-details-render (commit)
-  "Load COMMIT's changed files and message, or a list of selected commits."
+  "Load details for COMMIT, a local group or a list of selected commits."
   (git-islands-details-stop)
   (setq git-islands-details-commit commit
         git-islands-details-entries nil
         git-islands-details-text nil)
   (cond
    ((null commit) (git-islands-details-redraw "Select a commit"))
+   ((git-islands-local-p commit)
+    (setq git-islands-details-entries (git-islands-local-entries commit))
+    (git-islands-details-draw-when-ready))
    ((consp commit)
     (setq git-islands-details-entries (git-islands-commits-files git-islands-details-root commit))
     (git-islands-details-redraw))
@@ -1277,7 +1402,10 @@ For a continuous first-parent selection, return the net tree changes."
       (git-islands-details-redraw)
     (unless (eq (while-no-input (git-islands-details-redraw) 'done) 'done)
       ;; Never leave a partial Magit section tree available to file actions.
-      (git-islands-details-redraw (git-islands-commit-subject git-islands-details-commit))
+      (git-islands-details-redraw
+       (if (git-islands-local-p git-islands-details-commit)
+           (git-islands-local-label git-islands-details-commit)
+         (git-islands-commit-subject git-islands-details-commit)))
       (let ((pane (current-buffer)))
         (setq git-islands-details-draw-timer
               (run-with-idle-timer
@@ -1300,7 +1428,7 @@ For a continuous first-parent selection, return the net tree changes."
        (git-islands-details-entries
         (git-islands-tree-insert-entries git-islands-details-entries 0 t nil))
        (t (tool-islands-row 0 (propertize "No changed files" 'face 'tool-islands-dim))))
-      (unless notice
+      (unless (or notice (git-islands-local-p commit))
         (if (consp commit)
             (git-islands-details-render-several commit)
           (tool-islands-row 0 "")
@@ -1338,36 +1466,44 @@ For a continuous first-parent selection, return the net tree changes."
   (concat (propertize " " 'face 'header-line 'display (tool-islands-header-space 0))
           (propertize " Changes" 'face 'tool-islands-title)
           (when-let* ((commit git-islands-details-commit))
-            (propertize (concat "  " (if (consp commit)
-                                         (format "%d commits" (length commit))
-                                       (substring (git-islands-commit-hash commit) 0 8)))
+            (propertize (concat "  " (cond
+                                      ((git-islands-local-p commit) (git-islands-local-label commit))
+                                      ((consp commit) (format "%d commits" (length commit)))
+                                      (t (substring (git-islands-commit-hash commit) 0 8))))
                         'face 'tool-islands-dim))))
 
 (defalias 'git-islands-details-toggle #'tool-islands-toggle-section)
 
 (defun git-islands-details-show-file ()
-  "Show the file at point side by side, before and after the commit."
+  "Compare the selected file across the revisions or local versions shown."
   (interactive)
   (if-let* ((entry (get-text-property (pos-bol) 'git-islands-entry)))
-      (let* ((commits (ensure-list git-islands-details-commit))
-             ;; Several commits show their changes together.
-             (hash (git-islands-commit-hash (car commits)))
-             (parent (car (git-islands-commit-parents (car (last commits))))))
-        (git-islands-diff-show git-islands-details-root (git-islands-entry-path entry)
-                               :left-rev (and parent
-                                              (not (eq (git-islands-entry-change entry) 'added))
-                                              parent)
-                               :left-path (git-islands-entry-orig entry)
-                               :left-label (if parent (substring parent 0 8) "New file")
-                               :right-rev (unless (eq (git-islands-entry-change entry) 'deleted) hash)
-                               :right-empty (eq (git-islands-entry-change entry) 'deleted)
-                               :right-label (if (eq (git-islands-entry-change entry) 'deleted)
-                                                "Deleted" (substring hash 0 8))
-                               :step (let ((buffer (current-buffer))
-                                           (path (git-islands-entry-path entry)))
-                                       (lambda (forward)
-                                         (git-islands-diff-sibling
-                                          buffer path forward #'git-islands-details-show-file)))))
+      (let* ((selection git-islands-details-commit)
+             (kind (and (git-islands-local-p selection) (git-islands-local-kind selection)))
+             (path (git-islands-entry-path entry))
+             (buffer (current-buffer))
+             (change (git-islands-entry-change entry))
+             (deleted (eq change 'deleted))
+             (commits (unless kind (ensure-list selection)))
+             (before (pcase kind
+                       ('staged "HEAD")
+                       ('unstaged "")
+                       ('nil (car (git-islands-commit-parents (car (last commits)))))))
+             (after (pcase kind
+                      ('staged "")
+                      ('nil (git-islands-commit-hash (car commits))))))
+        (if (eq kind 'conflicts)
+            (git-islands-conflicts git-islands-details-root)
+          (git-islands-diff-show
+           git-islands-details-root path
+           :left-rev (unless (eq change 'added) before)
+           :left-path (git-islands-entry-orig entry)
+           :left-label (when (and commits before) (substring before 0 8))
+           :right-rev (unless deleted after)
+           :right-empty deleted
+           :right-label (when (and (eq kind 'staged) (not deleted)) "Index")
+           :step (lambda (forward)
+                   (git-islands-diff-sibling buffer path forward #'git-islands-details-show-file)))))
     (git-islands-details-toggle)))
 
 (defun git-islands-details-visit ()
@@ -1551,6 +1687,8 @@ The compact default leaves room for the commit table's author column.")
     ;; a selected row, which fills the window, would count as cut.
     (dolist (pane (git-islands-log-windows))
       (set-window-fringes pane 0 1))
+    (unless (gethash root git-islands-status-processes)
+      (git-islands-status-fetch root))
     (with-current-buffer log
       (setq git-islands-log-shown nil)
       (git-islands-log-after-command))
@@ -1595,7 +1733,11 @@ The compact default leaves room for the commit table's author column.")
     (select-window window)
     (with-current-buffer (window-buffer window)
       (if-let* ((position (git-islands-log-position hash)))
-          (progn (goto-char position) (recenter) (git-islands-log-after-command))
+          (progn
+            (goto-char position)
+            (setq git-islands-log-row position git-islands-log-marked nil git-islands-log-anchor nil)
+            (recenter)
+            (git-islands-log-after-command))
         (setq git-islands-log-select hash)
         (when git-islands-log-done
           ;; It may be filtered out: look in every branch.
