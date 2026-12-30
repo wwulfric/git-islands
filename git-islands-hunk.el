@@ -23,6 +23,94 @@
 (declare-function diff-hl-update "diff-hl")
 (declare-function posframe-workable-p "posframe")
 
+(defface git-islands-hunk-whitespace
+  '((((background dark)) :inherit fringe :foreground "#896944")
+    (t :inherit fringe :foreground "#F6DFC4"))
+  "Working lines whose only change is horizontal whitespace."
+  :group 'git-islands)
+
+(defvar git-islands-hunk-spacing (make-hash-table :test #'eq :weakness 'key)
+  "Whitespace-only lines keyed by diff-hl's actual change objects.
+Their identities survive the async handoff, unlike the diff buffer.")
+
+(defun git-islands-hunk-read-spacing (original buffer)
+  "Record whitespace-only edits while ORIGINAL's patch is still in BUFFER."
+  (let ((changes (funcall original buffer)))
+    (when changes
+      (with-current-buffer buffer
+        (save-excursion
+          (save-match-data
+            (goto-char (point-min))
+            (cl-loop for change in changes
+                     while (re-search-forward "^@@ -[0-9,]+ [+][0-9,]+ @@" nil t)
+                     when (and (eq (nth 3 change) 'change)
+                               (< (+ (nth 1 change) (nth 2 change)) 400))
+                     do
+                     (forward-line 1)
+                     (let (removed added (size 0))
+                       (while (and (< size git-islands-diff-refine-limit)
+                                   (looking-at "^[-+\\\\]"))
+                         (let ((end (pos-eol)))
+                           (cl-incf size (- end (point)))
+                           (when (< size git-islands-diff-refine-limit)
+                             (let ((text (buffer-substring-no-properties (1+ (point)) end)))
+                               (pcase (char-after)
+                                 (?- (push (concat text "\n") removed))
+                                 (?+ (push (concat text "\n") added))))))
+                         (forward-line 1))
+                       (when-let* (((< size git-islands-diff-refine-limit))
+                                   (matches (git-islands-diff-spacing-matches
+                                             (apply #'concat (nreverse removed))
+                                             (apply #'concat (nreverse added)))))
+                         (puthash change matches git-islands-hunk-spacing))))))))
+    changes))
+
+(defun git-islands-hunk-color-spacing (original changes reuse)
+  "Tint only matching working markers returned by ORIGINAL for CHANGES and REUSE."
+  (let ((markers (funcall original changes reuse)))
+    (when (and (display-graphic-p) (> (hash-table-count git-islands-hunk-spacing) 0))
+      (save-restriction
+        (widen)
+        (save-excursion
+          (let ((remaining markers))
+            (dolist (change changes)
+              (dolist (match (gethash change git-islands-hunk-spacing))
+                (when-let* ((o (nth (car match) remaining))
+                            (s (overlay-get o 'before-string))
+                            ((> (length s) 0))
+                            (display (get-text-property 0 'display s))
+                            ((consp (car-safe display)))
+                            ((eq (nth 2 (car display)) 'diff-hl-change)))
+                  (goto-char (overlay-start o))
+                  (when (equal (cdr match) (buffer-substring-no-properties (point) (pos-eol)))
+                    ;; Both the string and the display list are shared by diff-hl.
+                    (let ((copy (copy-sequence s))
+                          (spec (copy-tree display)))
+                      (setf (nth 2 (car spec)) 'git-islands-hunk-whitespace)
+                      (put-text-property 0 1 'display spec copy)
+                      (overlay-put o 'before-string copy)))))
+              (setq remaining (nthcdr (max 1 (nth 1 change)) remaining)))))))
+    markers))
+
+(defun git-islands-hunk-margin-layer (string)
+  "Identify the diff-hl layer of a margin glyph STRING, if any."
+  (when (and (stringp string) (> (length string) 0))
+    (pcase (get-text-property 0 'face string)
+      ((or 'diff-hl-margin-reference-change 'diff-hl-margin-reference-insert
+           'diff-hl-margin-reference-delete) 'reference)
+      ((or 'diff-hl-margin-change 'diff-hl-margin-insert 'diff-hl-margin-delete)
+       'working))))
+
+(defun git-islands-hunk-marker-layer (display)
+  "Read the layer from diff-hl's fringe or margin DISPLAY spec."
+  (pcase display
+    (`((margin ,_) ,glyph) (git-islands-hunk-margin-layer glyph))
+    (`((,(or 'left-fringe 'right-fringe) ,_ ,face))
+     (cond ((memq face '(diff-hl-reference-change diff-hl-reference-insert
+                         diff-hl-reference-delete)) 'reference)
+           ((memq face '(diff-hl-change diff-hl-insert diff-hl-delete
+                         git-islands-hunk-whitespace)) 'working)))))
+
 (defun git-islands-hunk-marker (position)
   "Return the diff-hl layer on the line of POSITION, or nil on blank lines."
   (save-restriction
@@ -43,11 +131,8 @@
                         (prefix (overlay-get o 'before-string))
                         ((> (length prefix) 0))
                         (display (get-text-property 0 'display prefix))
-                        ((consp (car-safe display)))
-                        (face (nth 2 (car display))))
-              (cond ((memq face '(diff-hl-reference-change diff-hl-reference-insert
-                                   diff-hl-reference-delete)) (setq reference t))
-                    ((memq face '(diff-hl-change diff-hl-insert diff-hl-delete)) (setq working t))))))
+                        (layer (git-islands-hunk-marker-layer display)))
+              (if (eq layer 'reference) (setq reference t) (setq working t)))))
         (when marked
           (cond ((eq working reference) 'unknown)
                 (reference 'reference)
@@ -105,11 +190,19 @@
           (setf (git-islands-snapshot-valid-p ref) (git-islands-snapshot-valid-p work))
           (unless (equal (git-islands-snapshot-left work) (git-islands-snapshot-right ref))
             (user-error "Reference changed during comparison"))
+          ;; Reference coordinates belong to the index or HEAD.  Project
+          ;; only unambiguous ranges onto the working buffer for p/n.
+          (setf (git-islands-snapshot-source-line-function ref)
+                (lambda (h)
+                  (let* ((first (car (git-islands-diff-side-lines h nil)))
+                         (live (git-islands-diff-map-line changes first t)))
+                    (unless (or (git-islands-snapshot-match work live)
+                                (seq-some (lambda (change) (git-islands-hunk-overlap h change)) changes))
+                      live))))
           (list ref
                 (and item (not hit)
                      (= line (git-islands-diff-map-line changes mapped t))
-                     (not (seq-some (lambda (change) (git-islands-hunk-overlap item change))
-                                    changes))
+                     (funcall (git-islands-snapshot-source-line-function ref) item)
                      item)
                 mapped))))))
 
@@ -134,25 +227,82 @@
       (if (or compare (not hunk))
           (progn
             (unless hunk (message "No unique change here. Showing a read-only overview"))
-            (git-islands-diff-show-snapshot snapshot :line mapped :hunk hunk :overview (not hunk)))
+            (git-islands-diff-show-snapshot snapshot :line mapped :hunk hunk :overview (not hunk) :range t))
         (git-islands-hunk-popup snapshot hunk window pos)))))
+
+(defvar git-islands-hunk-fringe-strings (make-hash-table :test #'eq :weakness 'key)
+  "Decorated copies of diff-hl's shared fringe strings.")
+
+(defun git-islands-hunk-fringe (original &rest args)
+  "Add a pointer and hover hint to ORIGINAL's marker for ARGS."
+  (let ((s (apply original args)))
+    (if (not (and (display-graphic-p) (stringp s) (> (length s) 0))) s
+      (or (gethash s git-islands-hunk-fringe-strings)
+          (puthash s (propertize s 'git-islands-marker t 'mouse-face 'highlight
+                                 'pointer 'hand 'help-echo "Preview this Git change")
+                   git-islands-hunk-fringe-strings)))))
+
+(defun git-islands-hunk-eof-hit-p (pos window y)
+  "Return non-nil when body coordinate Y hits the marker row of POS."
+  (when-let* (((integerp y))
+              ;; Right-side clicks can report EOB on a nonempty final line.
+              ;; Its marker stays at BOL even if an after-string wraps.
+              (bol (with-current-buffer (window-buffer window)
+                     (save-excursion (goto-char pos) (pos-bol))))
+              (at (posn-at-point bol window)))
+    (let* ((row (cdr (posn-actual-col-row at)))
+           (line (and row (window-line-height row window)))
+           (top (if line
+                    (- (nth 2 line) (window-header-line-height window)
+                       (window-tab-line-height window))
+                  (cdr (posn-x-y at))))
+           (height (or (car line) (cdr (posn-object-width-height at)))))
+      ;; Clip only the top hit boundary, not the origin of the row.
+      (and top height (<= (max 0 top) y) (< y (+ top height))))))
+
+(defun git-islands-hunk-click-position (start window)
+  "Resolve START in WINDOW across the full marker lane.
+Never claim an explicit image or another tool's clickable string.
+Some GUI ports report only a row in the fringe, without a buffer point."
+  (let* ((object (posn-object start))
+         (glyph (car-safe object))
+         (pos (posn-point start)))
+    (when (and (or (not object)
+                   (and (stringp glyph) (> (length glyph) 0)
+                        (or (get-text-property 0 'git-islands-marker glyph)
+                            (and (memq (posn-area start) '(left-margin right-margin))
+                                 (or (git-islands-hunk-margin-layer glyph)
+                                     (git-islands-hunk-marker-layer
+                                      (get-text-property 0 'display glyph)))))))
+               (memq (posn-area start)
+                     (if (eq (buffer-local-value 'diff-hl-side (window-buffer window)) 'right)
+                         '(right-fringe right-margin) '(left-fringe left-margin))))
+      (let ((y (cdr (posn-x-y start))))
+        (unless (integer-or-marker-p pos)
+          ;; Mouse events use body coordinates.  posn-at-x-y counts headers.
+          (when (and (integerp y) (<= 0 y) (< y (window-body-height window t)))
+            (setq pos (posn-point
+                       (posn-at-x-y 1 (+ y (window-header-line-height window)
+                                         (window-tab-line-height window)) window)))))
+        ;; Both a fringe event and the row lookup can report point-max
+        ;; throughout the blank area below the last displayed line.
+        (when (and (integer-or-marker-p pos)
+                   (or (/= pos (with-current-buffer (window-buffer window) (point-max)))
+                       (not (display-graphic-p (window-frame window)))
+                       (git-islands-hunk-eof-hit-p pos window y)))
+          pos)))))
 
 (defun git-islands-hunk-click (original event)
   "Handle fringe EVENT before ORIGINAL can move point to another line."
   (let* ((start (event-start event))
-         (window (posn-window start))
-         (pos (posn-point start)))
+         (window (posn-window start)))
     (if (not (and (window-live-p window)
                   (with-selected-window window (git-islands-hunk-supported-p))))
         (funcall original event)
-      (git-islands-hunk-close)
-      (when (and (integer-or-marker-p pos)
-                 (memq (posn-area start)
-                       (if (eq (buffer-local-value 'diff-hl-side (window-buffer window)) 'right)
-                           '(right-fringe right-margin) '(left-fringe left-margin))))
-        (when-let* ((layer (with-current-buffer (window-buffer window)
-                             (git-islands-hunk-marker pos))))
-          (git-islands-hunk-open window pos layer nil))))))
+      (when-let* ((pos (git-islands-hunk-click-position start window))
+                  (layer (with-current-buffer (window-buffer window)
+                           (git-islands-hunk-marker pos))))
+        (git-islands-hunk-open window pos layer nil)))))
 
 (defun git-islands-hunk-command (compare original)
   "Use ORIGINAL outside the supported workflow.  COMPARE skips the popup."
@@ -171,7 +321,10 @@
   (git-islands-hunk-command t original))
 
 (defconst git-islands-hunk-adapters
-  '((diff-hl-show-hunk--click . git-islands-hunk-click)
+  '((diff-hl-changes-from-buffer . git-islands-hunk-read-spacing)
+    (diff-hl--update-overlays . git-islands-hunk-color-spacing)
+    (diff-hl-fringe-spec . git-islands-hunk-fringe)
+    (diff-hl-show-hunk--click . git-islands-hunk-click)
     (diff-hl-show-hunk . git-islands-hunk-preview)
     (diff-hl-ediff-current-hunk . git-islands-hunk-compare)))
 
