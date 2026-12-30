@@ -234,8 +234,66 @@ files in graphical Emacs, load Git Islands and enable the marker bindings.
 (global-diff-hl-show-hunk-mouse-mode 1)
 ```
 
-Click a marker to preview it. Use `p` / `n` to navigate, `c` to copy the
-original text, `e` to compare the same snapshots and `q` to dismiss.
+Click a marker to highlight the change and see the original beside the
+clicked row. A pure addition shows only the toolbar. Pale orange marks
+whitespace changes within a working hunk. Actions still apply to that
+whole hunk. Long lines can extend over the sidebar. Use the arrow keys,
+Page Up / Page Down, the wheel or the horizontal scroll bar to explore
+the original without scrolling the editor.
+
+The preview and both diff views match words across the whole change, so
+wrapping a call can leave its unchanged arguments unmarked. Blue marks
+replacements, green insertions and gray deletions. A thin bar marks the
+corresponding gap for inline edits. The preview ignores one final newline
+when both versions have it. Copy and revert preserve the original text.
+
+In a two-pane or unified diff, open the gear menu or press `C-c C-h`.
+Settings apply to the current comparison and survive switching views.
+
+| Highlight | What changes |
+|---|---|
+| Words (default) | Highlight words across lines and navigate by Git hunk. |
+| Split changes | Keep word colors and stop at each visible block with `F7` / `S-F7`. |
+| Characters | Highlight individual edits within identifiers, numbers and strings. |
+| Lines | Show line backgrounds without inline colors. |
+
+Whitespace is visible by default. Ignore leading and trailing spaces,
+all horizontal spaces and tabs, or those plus blank lines. Filtering
+affects colors and navigation. **Stage and revert always apply to the
+whole Git hunk**, including ignored changes. The text, line numbers and
+gutter actions stay in place. Inline previews retain their own word view.
+
+Within each hunk the viewer and whitespace markers match informative
+lines before repeated braces and blank lines. On refresh, Git supplies
+new ranges and the viewer reuses matching text pairs, prioritizing the
+current change and visible lines. Expensive changes keep line colors.
+Try **Refine current change** to retry one hunk within the same size
+and time limits. Comparison runs in Emacs Lisp with no IDE dependency.
+
+In a full unified diff, a long unchanged section keeps three lines at
+each edge and folds the middle if at least five lines can be hidden.
+Click the summary to expand it. Use `TAB` within a section to toggle it,
+`S-TAB` to expand all or `C-c TAB` to collapse all. Search can reveal a
+hidden match. The comparison remembers local choices across redraws and
+viewer switches while the base range is unchanged. Set
+`git-islands-diff-context-lines` to nil to disable folding. Range previews
+and both side-by-side panes keep all lines visible.
+
+When scrolling with a precision wheel, the two panes align near one
+third of the viewport and account for wrapped rows and differing line
+heights. In supported source files, unique single-line calls can anchor
+a comparison. For example, replacing `read(x)` with `read(y)` followed by
+`log(x)` keeps the argument edit separate from the new call. When final
+newlines or trailing blank lines differ, the viewer can also pair a run
+of calls to the same function in order. Nested and incomplete calls use
+the normal cross-line matching.
+
+If a redraw fails and the viewer reports an incomplete display, it blocks
+hunk actions. Close the comparison with `C-c C-k` and reopen it.
+
+Use `p` / `n` to navigate, `c` to copy the original text and `q` to dismiss.
+Press `e` for Diff for Range, with one surrounding line on each side and
+the original line numbers. Reverting there closes the comparison.
 The viewer prefers two panes at 94 columns or more. Use `C-c C-u` to
 switch views. Reference changes and ambiguous locations are read-only.
 On working changes, `r` asks before reverting a single change in the editor.
@@ -243,9 +301,18 @@ With staged changes hidden and no explicit revision, `S` in the preview
 stages that change against the index. Terminal sessions and custom
 renderers keep their own behavior.
 
+Choose **Commit this change** or press `C`, enter a message in the
+minibuffer and confirm the file and line. The file must be saved, tracked
+and unstaged. The command commits just this working hunk through Magit
+with a private index, preserving other staged files. If a hook changes
+the committed tree or a concurrent writer changes the file's index entry,
+inspect `git diff --cached` before proceeding. The commit may already
+exist and the real index may need reconciliation.
+
 For integrations, capture a file buffer with
 `(git-islands-snapshot-capture (current-buffer) "HEAD")` and pass it to
-`git-islands-diff-show-snapshot` with `:line` or `:hunk`. Snapshots are
+`git-islands-diff-show-snapshot` with `:line` or `:hunk`. Add `:range t`
+to limit the view to a unique change. Snapshots are
 read-only by default. Run `make test-hunk` with both optional packages
 under `DEPS` to test the integration.
 
