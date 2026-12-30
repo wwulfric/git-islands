@@ -422,6 +422,15 @@ Filtering by user or text leaves gaps the graph cannot join."
               "\n")
       (put-text-property start (point) 'git-islands-local group))))
 
+(defun git-islands-log-local-position (group)
+  "Find the current row of GROUP, falling back to the first row if gone."
+  (save-excursion
+    (goto-char (point-min))
+    (when group
+      (forward-line (or (cl-position (git-islands-local-kind group) git-islands-log-locals
+                                     :key #'git-islands-local-kind) 0)))
+    (point)))
+
 (defun git-islands-log-update-locals (status)
   "Replace only the local rows, keeping the selection in the loaded history."
   (let ((groups (git-islands-log-local-groups status)))
@@ -435,29 +444,31 @@ Filtering by user or text leaves gaps the graph cannot join."
                             (forward-line (length git-islands-log-locals))
                             (point))))
              (old-point (point))
-             ;; Window points at the insertion boundary stay before new
-             ;; text.  Other history positions move with their commits.
-             (first-row-windows
-              (and (> git-islands-log-count 0)
-                   (seq-filter (lambda (w) (= (window-point w) old-start))
-                               (get-buffer-window-list (current-buffer) nil t)))))
+             ;; Deletion collapses points within the local rows.  A point
+             ;; exactly at the first commit also stays before inserted text.
+             ;; Later commits move with their window markers automatically.
+             (anchors
+              (cl-loop for w in (get-buffer-window-list (current-buffer) nil t)
+                       for pos = (window-point w)
+                       when (< pos old-start)
+                       collect (cons w (get-text-property pos 'git-islands-local))
+                       else when (and (= pos old-start) (> git-islands-log-count 0))
+                       collect (cons w 'first-commit))))
         (delete-region (point-min) old-start)
         (goto-char (point-min))
         (git-islands-log-insert-locals groups)
-        (dolist (window first-row-windows)
-          (unless (= (window-point window) (point))
-            (set-window-point window (point))))
-        (let ((delta (- (point) old-start)))
-          (cond
-           ((and (> git-islands-log-count 0) (>= row old-start))
-            (setq git-islands-log-row (+ row delta))
-            (goto-char (max (point-min) (+ old-point delta))))
-           (t
-            (goto-char (point-min))
-            (when selected
-              (forward-line (or (cl-position (git-islands-local-kind selected) groups
-                                             :key #'git-islands-local-kind) 0)))
-            (setq git-islands-log-row (point)))))
+        (let ((new-start (point)) (delta (- (point) old-start)))
+          (if (and (> git-islands-log-count 0) (>= row old-start))
+              (progn
+                (setq git-islands-log-row (+ row delta))
+                (goto-char (max (point-min) (+ old-point delta))))
+            (setq git-islands-log-row (git-islands-log-local-position selected))
+            (goto-char git-islands-log-row))
+          (pcase-dolist (`(,window . ,anchor) anchors)
+            (let ((pos (if (eq anchor 'first-commit) new-start
+                         (git-islands-log-local-position anchor))))
+              (unless (= (window-point window) pos)
+                (set-window-point window pos)))))
         (when (and (zerop (buffer-size)) git-islands-log-done)
           (git-islands-log-insert-empty))
         (tool-islands-highlight)

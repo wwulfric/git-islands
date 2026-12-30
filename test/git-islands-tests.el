@@ -911,6 +911,38 @@
               (should (= (window-point first) git-islands-log-row))
               (should (= (window-point other) (git-islands-log-position prior))))))))))
 
+(ert-deftest git-islands-log-background-windows-follow-local-groups ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "staged\n")
+    (git-islands-test-git "add" "README")
+    (git-islands-test-write "new" "untracked\n")
+    (git-islands-test-fetch root)
+    (save-window-excursion
+      (let ((log (git-islands-log-buffer root))
+            (staged (split-window-below))
+            (untracked (split-window-right)))
+        (with-current-buffer log
+          (git-islands-test-log-wait)
+          (goto-char (point-min))
+          (setq git-islands-log-row (point))
+          (set-window-buffer staged log)
+          (set-window-buffer untracked log)
+          (set-window-point staged (point-min))
+          (set-window-point untracked (line-beginning-position 2))
+          (git-islands-test-write "README" "working\n")
+          (git-islands-test-fetch root)
+          (should (= (window-point staged) git-islands-log-row))
+          (should (= (point) git-islands-log-row))
+          (should (eq (git-islands-local-kind git-islands-log-shown) 'staged))
+          (should (eq (git-islands-local-kind
+                       (get-text-property (window-point untracked) 'git-islands-local))
+                      'untracked))
+          (delete-file "new")
+          (git-islands-test-fetch root)
+          (should (= (window-point untracked) (point-min)))
+          (should (= (window-point staged) git-islands-log-row))
+          (should (> git-islands-log-row (point-min))))))))
+
 (ert-deftest git-islands-log-local-before-first-commit ()
   (git-islands-test-with-repo
     (git-islands-test-git "checkout" "-q" "--orphan" "empty")
