@@ -115,11 +115,12 @@
   "Return the color of lane color INDEX."
   (aref git-islands-graph-palette (mod index (length git-islands-graph-palette))))
 
-(defun git-islands-graph-image (row height columns background &optional head)
+(defun git-islands-graph-image (row height columns background &optional hollow link)
   "Return the image of ROW, HEIGHT pixels high and COLUMNS lanes wide.
-BACKGROUND rings the dot; HEAD draws it hollow, as the checked-out commit."
+BACKGROUND rings the dot.  HOLLOW marks HEAD and the working tree.
+LINK draws the dashed working tree edge `above' or `below' the dot."
   (let ((key (list (git-islands-graph-row-node row) (git-islands-graph-row-color row)
-                   (git-islands-graph-row-segments row) height columns background head)))
+                   (git-islands-graph-row-segments row) height columns background hollow link)))
     (or (gethash key git-islands-graph-cache)
         (puthash
          key
@@ -141,10 +142,14 @@ BACKGROUND rings the dot; HEAD draws it hollow, as the checked-out commit."
                              :stroke-width 1.6)))))
            (let ((cx (funcall x (git-islands-graph-row-node row)))
                  (color (git-islands-graph-color (git-islands-graph-row-color row))))
+             ;; Use the same half-lane geometry as the log's parent edges.
+             (when link
+               (svg-line svg cx (if (eq link 'above) 0 height) cx (/ height 2.0)
+                         :stroke color :stroke-width 1.6 :stroke-dasharray "3 2"))
              (svg-circle svg cx (/ height 2.0) 4
-                         :fill (if head background color)
-                         :stroke (if head color background)
-                         :stroke-width (if head 2 1.5)))
+                         :fill (if hollow background color)
+                         :stroke (if hollow color background)
+                         :stroke-width (if hollow 2 1.5)))
            (svg-image svg :ascent 'center))
          git-islands-graph-cache))))
 

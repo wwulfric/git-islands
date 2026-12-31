@@ -10,8 +10,8 @@
 - **Commit 工具窗口**：改动文件按 changelist 和文件夹分组。文件的复选框就是
   index，勾选即暂存。下方是提交信息，带有 Amend、Commit 和 Commit and Push。
 - **Git log**：带提交图的提交列表，可按分支、作者、日期、路径和文本过滤，
-  旁边有分支窗格和详情窗格。点击列表顶部的 Unstaged、Staged、Untracked
-  或 Conflicts 可查看对应文件，双击文件或按回车打开。部分暂存的文件会
+  旁边有分支窗格和详情窗格。点击列表顶部的 **Working Tree**，可在右侧
+  Changes 中按状态查看本地改动。双击文件或按回车打开。部分暂存的文件会
   同时出现在 Unstaged 和 Staged，分别显示各自的改动。在列表中按 `g`
   可刷新本地改动和提交历史。用 Shift 和 Cmd-点击选中多个提交，可以
   cherry-pick、revert 或对比。
