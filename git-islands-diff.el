@@ -374,26 +374,30 @@ A diff is one editor tab, as in IntelliJ, not the editor's whole strip."
 (defun git-islands-diff-blob-buffer (label root path text)
   "Return a read-only buffer named after LABEL holding TEXT, PATH's version.
 PATH is relative to ROOT."
-  (let ((buffer (generate-new-buffer (format "%s (%s)" (file-name-nondirectory path) label))))
-    (with-current-buffer buffer
-      (insert text)
-      ;; Choose the major mode as for the file itself, but run its hooks
-      ;; only once the buffer no longer seems to visit the file: a hook
-      ;; could save it there, as lsp-bridge does when the file is missing.
-      (let ((buffer-file-name (expand-file-name path root)))
-        (delay-mode-hooks (ignore-errors (set-auto-mode))))
-      (let ((git-islands-diff-temporary-buffer t))
-        (ignore-errors (run-mode-hooks))
-        (with-demoted-errors "Diff snapshot styling: %S"
-          (run-hooks 'git-islands-diff-snapshot-setup-hook)))
-      (unless (equal text (buffer-substring-no-properties (point-min) (point-max)))
-        (fundamental-mode)
-        (erase-buffer)
-        (insert text))
-      (setq buffer-read-only t)
-      (set-buffer-modified-p nil)
-      (goto-char (point-min)))
-    buffer))
+  (let ((buffer (generate-new-buffer (format "%s (%s)" (file-name-nondirectory path) label)))
+        ready)
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (insert text)
+            ;; Choose the major mode as for the file itself, but run its hooks
+            ;; only once the buffer no longer seems to visit the file: a hook
+            ;; could save it there, as lsp-bridge does when the file is missing.
+            (let ((buffer-file-name (expand-file-name path root)))
+              (delay-mode-hooks (ignore-errors (set-auto-mode))))
+            (let ((git-islands-diff-temporary-buffer t))
+              (ignore-errors (run-mode-hooks))
+              (with-demoted-errors "Diff snapshot styling: %S"
+                (run-hooks 'git-islands-diff-snapshot-setup-hook)))
+            (unless (equal text (buffer-substring-no-properties (point-min) (point-max)))
+              (fundamental-mode)
+              (erase-buffer)
+              (insert text))
+            (setq buffer-read-only t)
+            (set-buffer-modified-p nil)
+            (goto-char (point-min)))
+          (setq ready buffer))
+      (unless ready (kill-buffer buffer)))))
 
 (defun git-islands-diff-line-position (line)
   "Return the start of LINE in the current buffer, or its end past the last."
@@ -1651,6 +1655,7 @@ lines on the working side.  Keep the last newline outside the overlay."
                       (lambda (event)
                         (interactive "e")
                         (when (overlay-buffer o)
+                          (git-islands-diff-check-display session)
                           (select-window (posn-window (event-start event)))
                           (git-islands-diff-open-fold o)
                           (goto-char (overlay-start o)))))
@@ -1843,6 +1848,9 @@ sides; the margin numbers lines on both sides, as IntelliJ's gutter does."
   "Return a new unified viewer for SESSION, in the file's major mode."
   (let ((buffer (git-islands-diff-blob-buffer "Unified" (git-islands-diff-session-root session)
                                               (git-islands-diff-session-path session) "")))
+    ;; Register the buffer before running mode hooks so closing the
+    ;; comparison can release it even if a hook aborts setup.
+    (setf (git-islands-diff-session-unified session) buffer)
     (with-current-buffer buffer
       (setq git-islands-diff-current session)
       ;; The margin numbers both sides' lines, so turn off the buffer's
@@ -1898,33 +1906,37 @@ POSITION is an optional (LEFT . ROW) within the destination hunk."
               (git-islands-diff-open-fold o))))
         (recenter)))))
 
+(defun git-islands-diff-single-window ()
+  "Keep only the selected editor window, leaving side windows intact."
+  (let ((main (window-main-window)))
+    (unless (window-live-p main)
+      (delete-other-windows-internal (selected-window) main))))
+
 (defun git-islands-diff-layout (session viewer &optional hunk line position)
   "Show SESSION in VIEWER, `side-by-side' or `unified', in the selected window.
 Point goes to POSITION within HUNK, LINE, or the first difference."
-  (let ((left (git-islands-diff-session-left session))
-        (right (git-islands-diff-session-right session)))
-    (let ((main (window-main-window)))
-      (unless (window-live-p main)
-        (delete-other-windows-internal (selected-window) main)))
-    (if (eq viewer 'unified)
-        (let ((buffer (or (and (buffer-live-p (git-islands-diff-session-unified session))
-                               (git-islands-diff-session-unified session))
-                          (setf (git-islands-diff-session-unified session)
-                                (git-islands-diff-unified-buffer session)))))
-          (git-islands-diff-with-display-update session
-            (git-islands-diff-unified-render session))
+  (if (eq viewer 'unified)
+      (git-islands-diff-with-display-update session
+        ;; Finish setup and rendering before removing either split pane.
+        (unless (buffer-live-p (git-islands-diff-session-unified session))
+          (git-islands-diff-unified-buffer session))
+        (git-islands-diff-unified-render session)
+        (git-islands-diff-single-window)
+        (let ((buffer (git-islands-diff-session-unified session)))
           (set-window-buffer (selected-window) buffer)
-          (set-buffer buffer)
-          (unless (equal (window-margins) (cons left-margin-width right-margin-width))
-            (set-window-margins nil left-margin-width right-margin-width))
-          (setf (git-islands-diff-session-windows session) (list (selected-window)))
-          (git-islands-diff-focus session hunk line position))
-      (let ((left-window (selected-window))
-            ;; Use the actual split rules, independent of split-width-threshold.
-            (right-window (condition-case err (split-window-right)
-                            (error (user-error "%s" (error-message-string err))))))
-        (set-window-buffer left-window left)
-        (set-window-buffer right-window right)
+          (set-buffer buffer))
+        (unless (equal (window-margins) (cons left-margin-width right-margin-width))
+          (set-window-margins nil left-margin-width right-margin-width))
+        (setf (git-islands-diff-session-windows session) (list (selected-window)))
+        (git-islands-diff-focus session hunk line position))
+    (git-islands-diff-single-window)
+    ;; A refused split leaves a unified viewer intact and usable.
+    (let ((left-window (selected-window))
+          (right-window (condition-case err (split-window-right)
+                          (error (user-error "%s" (error-message-string err))))))
+      (git-islands-diff-with-display-update session
+        (set-window-buffer left-window (git-islands-diff-session-left session))
+        (set-window-buffer right-window (git-islands-diff-session-right session))
         (git-islands-diff-kill-unified session)
         (setf (git-islands-diff-session-windows session) (list left-window right-window))
         (dolist (window (list left-window right-window))

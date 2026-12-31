@@ -275,7 +275,11 @@ one side ends in a newline.  Extra calls stay on their own side."
                     (cl-decf i))
                   i))
               (name (lines i)
-                (git-islands-diff-call-name (git-islands-word-key (aref lines i)) language)))
+                (git-islands-diff-call-name (git-islands-word-key (aref lines i)) language))
+              (run-start (lines lo hi key)
+                (while (and (> hi lo) (equal key (name lines (1- hi))))
+                  (cl-decf hi))
+                hi))
     (let ((u (end a)) (v (end b)) (x 0) (y 0) prefix)
       (when (or one-lf (/= (- (length a) u) (- (length b) v)))
         ;; Stop before any matched trailing blanks.  Never reuse a line
@@ -284,13 +288,16 @@ one side ends in a newline.  Extra calls stay on their own side."
           (setq x (1+ (caar aligned)) y (1+ (cdar aligned)))
           (push (pop aligned) prefix))
         (when (and (< x u) (< y v) (or (> (- u x) 1) (> (- v y) 1)))
-          (let ((key (name a x)))
-            (when (and key
-                       (cl-loop for i from (1+ x) below u always (equal key (name a i)))
-                       (cl-loop for j from y below v always (equal key (name b j))))
-              (nconc (nreverse prefix)
-                     (cl-loop for i from x below u for j from y below v collect (cons i j))
-                     aligned))))))))
+          ;; A different call or a blank line before the run belongs to
+          ;; the preceding gap.  Pair only the shared trailing call name.
+          (when-let* ((key (name a (1- u)))
+                      ((equal key (name b (1- v))))
+                      (i (run-start a x u key))
+                      (j (run-start b y v key))
+                      ((or (> (- u i) 1) (> (- v j) 1))))
+            (nconc (nreverse prefix)
+                   (cl-loop for l from i below u for r from j below v collect (cons l r))
+                   aligned)))))))
 
 (defun git-islands-diff-anchors (a b policy language mode one-lf)
   "Choose line anchors for A and B under POLICY, LANGUAGE and MODE.

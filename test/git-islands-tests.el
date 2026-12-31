@@ -323,12 +323,14 @@
     (unwind-protect
         (with-selected-frame frame
           (unless precision (pixel-scroll-precision-mode 1))
+          (redisplay t)
           (git-islands-test-with-repo
             (let ((common (apply #'concat (make-list 80 "common\n"))))
               (git-islands-test-write "sample" common)
               (git-islands-test-git "add" "sample")
               ;; Start with filler taller than the wheel's visual anchor.
-              (git-islands-test-write "sample" (concat (make-string 160 ?x) "\n"
+              ;; A tiling compositor can grant less than the requested width.
+              (git-islands-test-write "sample" (concat (make-string (window-body-width) ?x) "\n"
                                                        (apply #'concat (make-list 14 "extra\n"))
                                                        common)))
             (let* ((session (git-islands-diff-show root "sample" :left-rev ""))
@@ -338,7 +340,7 @@
               (unwind-protect
                   (cl-flet ((common-y ()
                               (redisplay t)
-                              (let ((ys (cl-loop for w in windows for line in '(7 22)
+                              (let ((ys (cl-loop for w in windows for line in '(5 20)
                                                  collect (with-current-buffer (window-buffer w)
                                                            (cadr (pos-visible-in-window-p
                                                                   (git-islands-diff-line-position line)
@@ -347,10 +349,11 @@
                                 (should (= (car ys) (cadr ys)))
                                 (car ys))))
                     (select-window b)
-                    (let ((initial (common-y)))
-                      (shrink-window-horizontally 24)
+                    (let ((initial (common-y))
+                          (shrink (/ (window-body-width b) 3)))
+                      (shrink-window-horizontally shrink)
                       (should (> (common-y) initial))
-                      (enlarge-window-horizontally 24)
+                      (enlarge-window-horizontally shrink)
                       (should (= (common-y) initial))
                       ;; Cross the leading run in both directions, alternating drivers.
                       (let ((y initial))
@@ -1507,6 +1510,29 @@
                                  spans)
                          (if reverse (mapcar #'reverse expected) expected))))))))
 
+(ert-deftest git-islands-diff-repeated-calls-after-unmatched-prefix ()
+  (pcase-dolist
+      (`(,language ,old ,new ,extra-blank)
+       '((call "read(a)\nread(b)" "foo()\nread(c)\nread(d)\n" nil)
+         (lisp "(read-file a)\n(read-file b)" "(foo)\n(read-file c)\n(read-file d)\n" nil)
+         (call "foo(1)\nread(a)\nread(b)\n" "bar(1)\nread(c)\nread(d)\n\n" t)
+         (call "bar(1)\nbaz(2)\nread(a)\nread(b)" "foo(1)\nread(c)\nread(d)\n" nil)
+         (call "\nread(a)\nread(b)" "read(c)\nread(d)\n" nil)))
+    (dolist (mode '(words split preview))
+      (dolist (reverse '(nil t))
+        (let* ((a (if reverse new old)) (b (if reverse old new))
+               (result (git-islands-diff-compare a b (eq language 'lisp) mode 'exact language))
+               (spans (if (eq mode 'preview) result
+                        (mapcan #'git-islands-diff-block-spans result)))
+               (expected (append '(("a" "c") ("b" "d"))
+                                 (when (or (eq mode 'preview) (not extra-blank))
+                                   '(("" "\n"))))))
+          (should (equal (mapcar (lambda (s)
+                                   (list (substring a (caar s) (cdar s))
+                                         (substring b (caadr s) (cdadr s))))
+                                 (last spans (length expected)))
+                         (if reverse (mapcar #'reverse expected) expected))))))))
+
 (ert-deftest git-islands-diff-policy-offsets ()
   (let ((old "x = \"a b\"\n\tif α🌍好\n") (new "  x = \"ab\"  \n   if α🌍大\n"))
     (let ((blocks (git-islands-diff-compare old new nil 'characters 'ignore)))
@@ -1610,6 +1636,27 @@
         (should (equal summary (overlay-get fold 'before-string)))
         (should (zerop (hash-table-count (git-islands-diff-session-fold-state session))))))))
 
+(ert-deftest git-islands-diff-fold-click-rejects-incomplete-display ()
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (make-string 12 ?\n))
+      (let* ((git-islands-diff-context-lines 2)
+             (session (git-islands-diff-session-create :hunks (list (git-islands-hunk-create))))
+             (git-islands-diff-current session))
+        (git-islands-diff-fold-region session 1 (point-max) 1 12)
+        (let* ((fold (car git-islands-diff--folds))
+               (map (get-text-property 0 'keymap (overlay-get fold 'before-string)))
+               (click (lookup-key map [mouse-1]))
+               (event (list 'mouse-1 (list (selected-window) (overlay-start fold) '(0 . 0) 0))))
+          (setf (git-islands-diff-session-display-invalid session) t)
+          (should-error (funcall click event) :type 'user-error)
+          (should (overlay-get fold 'invisible))
+          (should (zerop (hash-table-count (git-islands-diff-session-fold-state session))))
+          (setf (git-islands-diff-session-display-invalid session) nil)
+          (funcall click event)
+          (should-not (overlay-get fold 'invisible)))))))
+
 (ert-deftest git-islands-diff-ignore-preserves-operations ()
   (git-islands-test-with-repo
     (git-islands-test-write "sample" "keep\ncall(foo)\ncontext\nlast\n")
@@ -1636,6 +1683,41 @@
             (should (equal (with-current-buffer (git-islands-diff-session-right s) (buffer-string))
                            "keep\ncall(foo)\ncontext\n  last\n")))
         (git-islands-diff-quit)))))
+
+(ert-deftest git-islands-diff-toggle-interrupted-setup-keeps-panes ()
+  (git-islands-test-with-repo
+    (git-islands-test-write "README" "working\n")
+    (dolist (phase '(snapshot mode render))
+      (let* ((git-islands-diff-viewer 'side-by-side)
+             (s (git-islands-diff-show root "README" :left-rev "HEAD"))
+             (windows (git-islands-diff-session-windows s))
+             (buffers (mapcar #'window-buffer windows))
+             (h (car (git-islands-diff-session-hunks s)))
+             temporary)
+        (unwind-protect
+            (progn
+              (let ((git-islands-diff-snapshot-setup-hook
+                     (list (lambda ()
+                             (setq temporary (current-buffer))
+                             (when (eq phase 'snapshot) (signal 'quit nil)))))
+                    (git-islands-diff-mode-hook
+                     (list (lambda () (when (eq phase 'mode) (error "setup failed"))))))
+                (if (eq phase 'render)
+                    (cl-letf (((symbol-function 'git-islands-diff-unified-render)
+                               (lambda (_) (error "render failed"))))
+                      (should-error (git-islands-diff-toggle-viewer)))
+                  (should (eq (condition-case err (git-islands-diff-toggle-viewer)
+                                 ((error quit) (car err)))
+                               (if (eq phase 'snapshot) 'quit 'error)))))
+              (should temporary)
+              (should (cl-every #'window-live-p windows))
+              (should (equal buffers (mapcar #'window-buffer windows)))
+              (should (git-islands-diff-session-display-invalid s))
+              (should-error (git-islands-diff-stage-hunk h) :type 'user-error)
+              (should-error (git-islands-diff-revert-hunk h) :type 'user-error))
+          (git-islands-diff-quit))
+        (should-not (buffer-live-p temporary))
+        (should-not (frame-parameter nil 'git-islands-diff))))))
 
 (ert-deftest git-islands-diff-toggle-pending-edit ()
   (git-islands-test-with-repo
@@ -2131,6 +2213,7 @@
     (unwind-protect
         (with-selected-frame frame
           (unless precision (pixel-scroll-precision-mode 1))
+          (redisplay t)
           (let* ((a (selected-window)) (b (split-window-right))
                  (pixel-scroll-precision-interpolate-mice nil)
                  (session (git-islands-diff-session-create
@@ -2154,18 +2237,32 @@
             (setf (git-islands-diff-session-hunks session) (git-islands-diff-texts left right))
             (select-window b)
             (redisplay t)
-            (dotimes (_ 25)
-              (execute-kbd-macro
-               (vector (list 'wheel-down (posn-at-x-y 40 40 b) 1 nil (cons 0.0 (- (/ height 2.0))))))
-              (redisplay t)
-              (let ((ys (cl-loop for w in (list a b) collect
-                                 (with-current-buffer (window-buffer w)
-                                   (cadr (pos-visible-in-window-p
-                                          (git-islands-diff-line-position (+ row 8)) w t))))))
-                (should (cl-every #'numberp ys))
-                (when last-y (should (<= (car ys) last-y)))
-                (setq last-y (car ys) other-y (cadr ys))))
-            (should (= last-y other-y))))
+            ;; The panes advance proportionally over the wrap and tall row.
+            ;; Require exact alignment once the first following common row
+            ;; reaches the visual anchor, regardless of the frame height.
+            (let ((depth (/ (window-body-height b t) 3)) (steps 0) crossed)
+              (while (and (< steps 48) (or (null other-y) (> other-y depth)))
+                (cl-incf steps)
+                (execute-kbd-macro
+                 (vector (list 'wheel-down (posn-at-x-y 40 40 b) 1 nil
+                               (cons 0.0 (- (/ height 2.0))))))
+                (redisplay t)
+                (let ((ys (cl-loop for w in (list a b) collect
+                                   (with-current-buffer (window-buffer w)
+                                     (cadr (pos-visible-in-window-p
+                                            (git-islands-diff-line-position (+ row 4)) w t))))))
+                  (should (cl-every #'numberp ys))
+                  (when last-y (should (<= (car ys) last-y)))
+                  (when other-y (should (< (cadr ys) other-y)))
+                  (setq last-y (car ys) other-y (cadr ys))
+                  ;; The right row is twice as tall. Its remaining distance
+                  ;; below the anchor must be halved on the left.
+                  (when (< 0 (- other-y depth) (* 2 height))
+                    (setq crossed t)
+                    (should (<= (abs (- (* 2 (- last-y depth)) (- other-y depth))) 1)))))
+              (should crossed)
+              (should (<= other-y depth))
+              (should (= last-y other-y)))))
       (unless precision (pixel-scroll-precision-mode -1))
       (delete-frame frame)
       (kill-buffer left)
